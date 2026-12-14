@@ -1,7 +1,7 @@
 import AppIntents
 import AppCore
 
-// Shortcuts, Siri, Spotlight and the Action button. They open the app because Face ID needs it on screen.
+// 仅查询审批状态时无需打开应用。
 
 struct ComputerEntity: AppEntity {
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Computer"
@@ -65,11 +65,55 @@ struct LockComputerIntent: AppIntent {
     }
 }
 
+struct IsApprovalRequiredIntent: AppIntent {
+    static let title: LocalizedStringResource = "Is Approval Required"
+    static let description = IntentDescription("Checks whether a paired computer has any pending requests without opening the app.")
+    static let openAppWhenRun = false
+
+    @Parameter(title: "Computer")
+    var computer: ComputerEntity
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Is approval required on \(\.$computer)?")
+    }
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ReturnsValue<Bool> {
+        let pending = try await PhoneModel.shared.checkApprovals(onMachineWithId: computer.id, showInApp: false)
+        return .result(value: pending)
+    }
+}
+
+struct ApproveActionIntent: AppIntent {
+    static let title: LocalizedStringResource = "Approve Action"
+    static let description = IntentDescription("Opens pending requests for a paired computer. Review a request and tap Approve to confirm with Face ID or Touch ID.")
+    static let openAppWhenRun = true
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
+
+    @Parameter(title: "Computer")
+    var computer: ComputerEntity
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Review requests on \(\.$computer)")
+    }
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let pending = try await PhoneModel.shared.checkApprovals(onMachineWithId: computer.id, showInApp: true)
+        if pending { return .result(dialog: "Review the requests from \(computer.name) in the app.") }
+        return .result(dialog: "No requests are waiting on \(computer.name).")
+    }
+}
+
 struct PhoneShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(intent: UnlockComputerIntent(), phrases: ["Unlock my computer with \(.applicationName)"],
                     shortTitle: "Unlock Computer", systemImageName: "lock.open")
         AppShortcut(intent: LockComputerIntent(), phrases: ["Lock my computer with \(.applicationName)"],
                     shortTitle: "Lock Computer", systemImageName: "lock")
+        AppShortcut(intent: IsApprovalRequiredIntent(), phrases: ["Check for pending requests with \(.applicationName)"],
+                    shortTitle: "Is Approval Required", systemImageName: "questionmark.circle")
+        AppShortcut(intent: ApproveActionIntent(), phrases: ["Review pending requests with \(.applicationName)"],
+                    shortTitle: "Approve Action", systemImageName: "checkmark.circle")
     }
 }

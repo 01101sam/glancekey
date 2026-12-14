@@ -137,7 +137,7 @@ struct ContentView: View {
                 }
             }
             .refreshable { await model.refresh() }
-            .onChange(of: model.scrollTarget) { _, target in
+            .onChange(of: model.scrollTarget, initial: true) { _, target in
                 guard let target else { return }
                 // A card button opened the app: what it's about may be behind a computer's page or a sheet.
                 path.removeAll()

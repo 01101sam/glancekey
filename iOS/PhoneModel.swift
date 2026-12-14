@@ -41,6 +41,26 @@ struct MachineStatus: Equatable {
     /// How long its approvals wait for the iPhone (`ApprovalWait`); nil if it can't be changed from here.
     var approvalWait: Int?
     var checkedAt = Date()
+
+    func waitingApprovals(on machine: PairedMachine) -> [WaitingApproval] {
+        let now = Date()
+        return approvals.compactMap { approval in
+            let seconds = min(max(approval.expiresIn, 0), ApprovalWait.untilAnswered)
+            let expiresAt = checkedAt.addingTimeInterval(TimeInterval(seconds))
+            guard expiresAt > now else { return nil }
+            return WaitingApproval(machine: machine, approval: approval, expiresAt: expiresAt)
+        }
+    }
+}
+
+private extension MachineStatus {
+    init(_ hello: HelloResponse) {
+        self.init(locked: hello.locked, approvals: hello.approvals ?? [], approvalWait: hello.approvalWait)
+    }
+}
+
+private struct ComputerNotPaired: LocalizedError {
+    var errorDescription: String? { "This computer is no longer paired. Choose a paired computer." }
 }
 
 /// A password prompt on one of the computers, waiting for you (see `Approval`).
@@ -138,16 +158,9 @@ final class PhoneModel: ObservableObject {
     }
 
     var waitingApprovals: [WaitingApproval] {
-        let now = Date()
-        return machines.flatMap { machine -> [WaitingApproval] in
-            guard let status = statuses[machine.machineId] else { return [] }
-            return status.approvals.map {
-                // The bound keeps a bad value from the relay harmless.
-                WaitingApproval(machine: machine, approval: $0,
-                                expiresAt: status.checkedAt.addingTimeInterval(TimeInterval(min(max($0.expiresIn, 0), ApprovalWait.untilAnswered))))
-            }
+        machines.flatMap { machine in
+            statuses[machine.machineId]?.waitingApprovals(on: machine) ?? []
         }
-        .filter { $0.expiresAt > now }
     }
 
     var lockedMachines: [PairedMachine] {
@@ -155,6 +168,23 @@ final class PhoneModel: ObservableObject {
     }
 
     // MARK: - Asking the computers (no Face ID)
+
+    func checkApprovals(onMachineWithId id: String, showInApp: Bool) async throws -> Bool {
+        guard let machine = machines.first(where: { $0.machineId == id }) else { throw ComputerNotPaired() }
+        let hello = try await machine.client.hello(deviceId: machine.deviceId)
+        try Task.checkCancellation()
+        guard machines.contains(where: { $0.machineId == id && $0.deviceId == machine.deviceId }) else {
+            throw ComputerNotPaired()
+        }
+
+        let status = MachineStatus(hello)
+        let first = status.waitingApprovals(on: machine).first
+        if showInApp {
+            statuses[id] = status
+            scrollTarget = first?.id ?? id
+        }
+        return first != nil
+    }
 
     /// Asks every paired computer whether it's locked and what it's waiting for, all at once.
     func refresh() async {
@@ -178,7 +208,7 @@ final class PhoneModel: ObservableObject {
         for (machine, result) in results {
             switch result {
             case .success(let hello):
-                statuses[machine.machineId] = MachineStatus(locked: hello.locked, approvals: hello.approvals ?? [], approvalWait: hello.approvalWait)
+                statuses[machine.machineId] = MachineStatus(hello)
                 if hello.machineName != machine.machineName {
                     update(machine.machineId) { $0.machineName = hello.machineName }
                 }

@@ -32,6 +32,17 @@ Mac 菜单的 **Updates** 提供同样的检查和更新操作。更新器每 30
 
 GitHub 每天约香港时间 04:17 检查上游。已验证的文档、图片和本地化资源等可自动合并。程序源码先在隔离环境编译，合并需要复核。冲突、工作流、脚本及敏感修改会生成 `manual-review/` 复核说明。公开仓库连续 60 天无活动可能被 GitHub 暂停定时工作流。可在 Actions 手动运行 **Sync upstream**。
 
+## 收到 Mac 审批通知后打开请求
+
+iOS 27 的[通知自动化](https://support.apple.com/zh-cn/149045)可以按 App 和通知文字触发快捷指令。先配对 Mac，在 GlanceKey 设置里打开 **Notify me**。为确保收到普通通知，请关闭 **Show on the Lock Screen**。开启时，提醒可能只出现在实时活动里。
+
+1. 在“快捷指令”中新建快捷指令，取名为“Mac 请求审批”。添加 GlanceKey 的 **Is Approval Required**，在 **Computer** 中选择已配对的 Mac。
+2. 添加“如果”，条件为上一步的结果为真。在分支中添加 **Approve Action**，选同一台 Mac。
+3. 为这条快捷指令添加“收到通知”自动化，来源选 GlanceKey。可按通知文字筛选，例如 `Studio is waiting for you`。把 `Studio` 换成你的 Mac 名称。若系统提供“立即运行”，选中它。
+4. 收到通知后，按 iOS 提示解锁 iPhone。核对 App 中的电脑名和请求内容，点 **Approve**，再用 Face ID 或 Touch ID 确认。
+
+查询只返回是否有待审批请求。电脑离线时，快捷指令会报错。打开 App 时会重新查询，请求已过期就不会批准。iOS 决定锁屏时能否前台打开 App，快捷指令无法替你解锁 iPhone。
+
 ## 中继与推送
 
 外部检查入口为 `/health`。成功只表明配置完整、密钥可用于本地签名。Apple 接受通知和设备显示通知需分别验证。开发版使用 Sandbox，生产版使用包含目标真机的 Ad Hoc 描述文件。切换时先备好对应密钥，执行 `make build` 验证新签名，再同步切换中继和安装包。切换后打开应用重新注册通知。
