@@ -1,0 +1,219 @@
+#!/usr/bin/python3 -I
+"""更新器只采纳指定主分支及其成功的 Verify，使用独立的临时检出目录。"""
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+REPO = "01101sam/glancekey"
+SCRIPT = Path(__file__).resolve()
+HOME = Path.home()
+NAME = REPO.split("/")[1]
+LABEL = f"hk.0s.{NAME}.update"
+PLIST = HOME / "Library/LaunchAgents" / f"{LABEL}.plist"
+PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:/usr/local/go/bin"
+INTERVAL = 1800
+
+
+def state_dir():
+    if SCRIPT.parent.name != "scripts":
+        return SCRIPT.parent
+    project = (SCRIPT.parents[1] / "project.yml").read_text()
+    name = re.search(r"^ +APP_NAME: ([A-Za-z0-9]+)$", project, re.M)[1]
+    return HOME / "Library/Application Support" / name
+
+
+def atomic(path, data, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        temp.write(data)
+        os.fchmod(temp.fileno(), mode)
+    os.replace(temp.name, path)
+
+
+def agent(state):
+    return plistlib.dumps({
+        "Label": LABEL,
+        "ProgramArguments": ["/usr/bin/python3", "-I", str(state / SCRIPT.name), "--agent"],
+        "EnvironmentVariables": {"PATH": PATH},
+        "RunAtLoad": True, "StartInterval": INTERVAL,
+        "WatchPaths": [str(state / "check-now")],
+        "ProcessType": "Background",
+    })
+
+
+def install_agent(state):
+    # 固定更新器副本，后续修改开发目录不能改变登录时执行的入口。
+    print(f"Enabling automatic local builds from https://github.com/{REPO} main after Verify.", flush=True)
+    PLIST.parent.mkdir(parents=True, exist_ok=True)
+    atomic(state / SCRIPT.name, SCRIPT.read_bytes(), 0o700)
+    atomic(PLIST, agent(state), 0o600)
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], stderr=subprocess.DEVNULL)
+    subprocess.run(["launchctl", "bootstrap", domain, PLIST], check=True)
+
+
+def get(url):
+    request = urllib.request.Request(url, headers={"User-Agent": LABEL, "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        if response.geturl() != url or response.status != 200:
+            raise RuntimeError("Unexpected server response")
+        return json.load(response)
+
+
+def approved():
+    base = "https://api.github.com/repos/" + REPO
+    branch = get(base + "/branches/main")
+    sha = branch["commit"]["sha"]
+    if branch["name"] != "main" or not re.fullmatch("[a-f0-9]{40}", sha):
+        raise RuntimeError("Invalid main revision")
+    result = get(base + "/actions/workflows/verify.yml/runs?branch=main&head_sha=" + sha)
+    for run in result["workflow_runs"]:
+        if (run["name"] == "Verify" and run["path"] == ".github/workflows/verify.yml"
+                and run["head_sha"] == sha and run["head_branch"] == "main"
+                and run["event"] in ("push", "workflow_dispatch")
+                and run["repository"]["full_name"].lower() == REPO
+                and run["head_repository"] and run["head_repository"]["full_name"].lower() == REPO
+                and run["status"] == "completed" and run["conclusion"] == "success"):
+            return sha
+    raise RuntimeError(f"Waiting for Verify on {sha[:10]}")
+
+
+def checkout(root, sha):
+    # 禁用系统和用户级 Git 重写、模板及钩子。先验提交，再检出源文件。
+    env = {"HOME": str(HOME), "PATH": PATH, "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https"}
+
+    def git(*args):
+        return subprocess.check_output(["/usr/bin/git", "-c", "core.hooksPath=/dev/null",
+                                        "-c", "http.followRedirects=false", *args],
+                                       cwd=root, env=env, timeout=180).decode().strip()
+
+    git("init", "-q", "--template=")
+    git("fetch", "-q", "--depth=1", "--no-tags", f"https://github.com/{REPO}.git", "refs/heads/main")
+    if git("rev-parse", "FETCH_HEAD") != sha:
+        raise RuntimeError("Main changed during download. Will retry.")
+    git("checkout", "-q", "--detach", sha)
+    if git("rev-parse", "HEAD") != sha or git("status", "--porcelain"):
+        raise RuntimeError("Unclean update checkout")
+    config = json.loads((root / "relay/wrangler.jsonc").read_text())
+    env_name = config["vars"]["APNS_ENVIRONMENT"]
+    health = get("https://secure-apple-auth.0s.hk/health")
+    if env_name not in ("sandbox", "production") or health.get("ok") is not True or health.get("environment") != env_name:
+        raise RuntimeError("Relay unavailable or APNs environment mismatch")
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def due(state, record, sha, target):
+    if record.get("sha") != sha:
+        return True
+    if target == "mac" and not (HOME / "Applications" / (state.name + ".app")).is_dir():
+        return True
+    if target == "ios" and not (state / "iphone-udid").is_file():
+        return True
+    return time.time() >= record["renew"]
+
+
+def receipt(root, target, sha):
+    expiry = (root / f"build/selfhost/{target}.expiry").read_text().strip()
+    until = dt.datetime.strptime(expiry, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
+    # 到期前两周请求续签。若 Xcode 仍选用旧描述文件，每天最多重试一次。
+    renew = max(time.time() + 86400, until - 14 * 86400)
+    return {"sha": sha, "expires": expiry, "renew": renew}
+
+
+def update(state, check):
+    ledger = state / "updates.json"
+    records = json.loads(ledger.read_text()) if ledger.exists() else {}
+    checked = now()
+
+    def status(message):
+        success = records.get("success", "never")
+        text = f"{message}\nLast success: {success}\nLast check: {checked}\n"
+        atomic(state / "update-status.txt", text.encode())
+        print(message, flush=True)
+
+    status("Checking main and Verify...")
+    stage = "Update check"
+    try:
+        sha = approved()
+        short = sha[:10]
+        pending = [t for t in ("mac", "ios") if due(state, records.get(t, {}), sha, t)]
+        if not pending:
+            status(f"Up to date ({short})")
+            return 0
+        if check:
+            status(f"Update or renewal available ({short})")
+            return 0
+        stage = "Download"
+        status(f"Downloading verified revision {short}...")
+        with tempfile.TemporaryDirectory(prefix="source-", dir=state) as directory:
+            root = Path(directory)
+            checkout(root, sha)
+            for target in pending:
+                label = "Mac" if target == "mac" else "iPhone"
+                stage = label + " update"
+                status(f"Updating {label} ({short})...")
+                command = ["/usr/bin/python3", "-I", root / "scripts/selfhost"]
+                subprocess.run([*command, "build", target], cwd=root, check=True)
+                if approved() != sha:
+                    raise RuntimeError("Main changed while building. Will retry.")
+                subprocess.run([*command, "install", target], cwd=root, check=True)
+                records[target] = receipt(root, target, sha)
+                if target == pending[-1]:
+                    records["success"] = now()
+                atomic(ledger, json.dumps(records).encode())
+        status(f"Updated ({short})")
+        return 0
+    except RuntimeError as error:
+        status(str(error))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        status(f"{stage} pending. Will retry.")
+        print(error, file=sys.stderr)
+    return 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Check or install verified updates")
+    group = parser.add_mutually_exclusive_group()
+    for option in ("check", "agent", "plist", "install-agent"):
+        group.add_argument("--" + option, action="store_true")
+    args = parser.parse_args()
+    state = state_dir()
+    if args.plist:
+        sys.stdout.buffer.write(agent(state))
+        return 0
+    os.umask(0o077)
+    state.mkdir(parents=True, exist_ok=True)
+    if args.install_agent:
+        install_agent(state)
+        return 0
+    with (state / "update.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        request = state / "check-now"
+        status = state / "update-status.txt"
+        if args.agent and request.exists():
+            claimed = state / "check-now.active"
+            request.replace(claimed)
+            args.check = claimed.read_bytes().strip() != b"update"
+            claimed.unlink()
+        elif args.agent and status.exists() and time.time() - status.stat().st_mtime < INTERVAL - 15:
+            return 0
+        os.environ["PATH"] = PATH
+        return update(state, args.check)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

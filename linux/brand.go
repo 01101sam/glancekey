@@ -8,10 +8,10 @@ import "strings"
 const (
 	appName      = "GlanceKey"
 	appID        = "glancekey"
-	defaultRelay = "https://relay.glancekey.com"
+	defaultRelay = "https://secure-apple-auth.0s.hk"
 
 	agentCommand = appID + "-agent"
-	urlScheme    = appID
+	urlScheme    = "hk.0s." + appID
 )
 
 // envPrefix starts the environment variables that change settings for testing, e.g. GLANCEKEY_RELAY.

@@ -7,30 +7,30 @@ import Foundation
 public enum Brand {
     public static let name = "GlanceKey"
     public static let id = "glancekey"
-    public static let relay = URL(string: "https://relay.glancekey.com")!
-    /// The relay we host, also under the address pairings from before 2026-10-26 use. Only computers on it have the
-    /// App Store app's free limits (`FreeLimits`).
-    public static let hostedRelayHosts: Set<String> = ["relay.glancekey.com", "glancekey.dinkelworks.nl"]
-    public static let website = URL(string: "https://www.glancekey.com")!
-    public static let download = website.appending(path: "download")
-    public static let docs = website.appending(path: "docs")
-    public static let privacyPolicy = website.appending(path: "privacy")
+    public static let bundleID = "hk.0s.\(id)"
+    public static let urlScheme = bundleID
+    public static let relay = URL(string: "https://secure-apple-auth.0s.hk")!
+    public static let website = URL(string: "https://github.com/01101sam/\(id)")!
+    public static let download = website
+    public static let docs = website.appending(path: "blob/main/README.md")
+    public static let privacyPolicy = website.appending(path: "blob/main/site/public/privacy.html")
 
-    /// Whether `relay` is ours, under either address (a trailing dot is the same host).
-    public static func isHostedRelay(_ relay: URL) -> Bool {
-        var host = relay.host()?.lowercased() ?? ""
-        if host.hasSuffix(".") { host.removeLast() }
-        return hostedRelayHosts.contains(host)
+    /// 只接受配置中的完整 HTTPS 地址，拒绝端口、路径、查询串及用户信息等变体。
+    public static func isHostedRelay(_ candidate: URL) -> Bool {
+        candidate.absoluteString == relay.absoluteString
     }
 
-    /// Whether two relay addresses reach the same relay: ours under either address, or the same address.
+    public static func isMachineID(_ id: String) -> Bool {
+        (8...64).contains(id.utf8.count) && id.allSatisfy {
+            $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-")
+        }
+    }
+
     public static func isSameRelay(_ one: URL, _ other: URL) -> Bool {
-        (isHostedRelay(one) && isHostedRelay(other)) || one == other
+        isHostedRelay(one) && isHostedRelay(other)
     }
-
-    public static let urlScheme = id
 
     public static func keychainService(_ item: String) -> String {
-        "nl.dinkelworks.\(id).\(item)"
+        "\(bundleID).\(item)"
     }
 }

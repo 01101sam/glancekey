@@ -118,7 +118,8 @@ final class PhoneModel: ObservableObject {
 
     private init() {
         let defaults = UserDefaults.standard
-        machines = defaults.data(forKey: Defaults.machines).flatMap { try? JSONDecoder().decode([PairedMachine].self, from: $0) } ?? []
+        let saved = defaults.data(forKey: Defaults.machines).flatMap { try? JSONDecoder().decode([PairedMachine].self, from: $0) } ?? []
+        machines = saved.filter { Brand.isHostedRelay($0.relay) && Brand.isMachineID($0.machineId) }
         notificationsEnabled = defaults.bool(forKey: Defaults.notifications)
         pushToken = defaults.string(forKey: Defaults.pushToken)
     }

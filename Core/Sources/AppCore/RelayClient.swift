@@ -4,6 +4,7 @@ public enum ClientError: Error, LocalizedError, Equatable {
     case unreachable
     case server(status: Int, message: String)
     case wrongMachine
+    case invalidDestination
     case invalidResponse
 
     public var errorDescription: String? {
@@ -11,6 +12,7 @@ public enum ClientError: Error, LocalizedError, Equatable {
         case .unreachable: "Can't reach the \(Brand.name) relay. Check your internet connection."
         case .server(_, let message): message
         case .wrongMachine: "A different computer answered. Pair this iPhone again."
+        case .invalidDestination: "This computer is not on the configured relay. Pair it again."
         case .invalidResponse: "Your computer sent an unexpected response."
         }
     }
@@ -18,17 +20,25 @@ public enum ClientError: Error, LocalizedError, Equatable {
 
 /// The iPhone side of the protocol: talks to one computer through the relay. Used by the iPhone app and `fake-phone`.
 public struct RelayClient: Sendable {
-    public var relay: URL
-    public var machineId: String
-    public var session: URLSession
+    private let relay: URL?
+    public let machineId: String
+    private let session: URLSession
+    public static let relaySession = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
     public var helloTimeout: TimeInterval = 10
     /// Unlocking waits for the lock screen to go away, so give it longer.
     public var commandTimeout: TimeInterval = 30
 
-    public init(relay: URL, machineId: String, session: URLSession = URLSession(configuration: .ephemeral)) {
-        self.relay = relay
+    public init(relay: URL, machineId: String, session: URLSession = relaySession) {
+        self.relay = Brand.isHostedRelay(relay) ? Brand.relay : nil
         self.machineId = machineId
         self.session = session
+    }
+
+    /// 仅命令行测试工具能指定本地测试中继。
+    package init(testRelay relay: URL, machineId: String) {
+        self.session = Self.relaySession
+        self.relay = relay
+        self.machineId = machineId
     }
 
     public init(invite: PairingInvite) {
@@ -80,6 +90,7 @@ public struct RelayClient: Sendable {
     }
 
     private func post<Body: Encodable, Response: Decodable>(_ endpoint: String, body: Body, timeout: TimeInterval) async throws -> Response {
+        guard let relay, Brand.isMachineID(machineId) else { throw ClientError.invalidDestination }
         let url = relay.appendingPathComponent("v1/m/\(machineId)/\(endpoint)")
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.httpMethod = "POST"
@@ -100,5 +111,12 @@ public struct RelayClient: Sendable {
         }
         guard let decoded = try? JSONDecoder().decode(Response.self, from: data) else { throw ClientError.invalidResponse }
         return decoded
+    }
+}
+
+private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }

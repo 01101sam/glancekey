@@ -7,8 +7,8 @@
 
   ],
   "settings" : {
-    "_applicationInternalID" : "nl.dinkelworks.glancekey",
-    "_developerTeamID" : "U78YQGE72M",
+    "_applicationInternalID" : "hk.0s.glancekey",
+    "_developerTeamID" : "2UPMU92PCA",
     "_failTransactionsEnabled" : false,
     "_locale" : "en_US",
     "_renewalBillingIssuesEnabled" : false,
@@ -42,7 +42,7 @@
               "locale" : "en_US"
             }
           ],
-          "productID" : "nl.dinkelworks.glancekey.unlimited.yearly",
+          "productID" : "hk.0s.glancekey.unlimited.yearly",
           "recurringSubscriptionPeriod" : "P1Y",
           "referenceName" : "Unlimited Yearly",
           "subscriptionGroupID" : "8B3E6D20",
@@ -70,7 +70,7 @@
               "locale" : "en_US"
             }
           ],
-          "productID" : "nl.dinkelworks.glancekey.unlimited.monthly",
+          "productID" : "hk.0s.glancekey.unlimited.monthly",
           "recurringSubscriptionPeriod" : "P1M",
           "referenceName" : "Unlimited Monthly",
           "subscriptionGroupID" : "8B3E6D20",

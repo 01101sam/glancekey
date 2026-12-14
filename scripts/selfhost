@@ -1,0 +1,303 @@
+#!/usr/bin/python3 -I
+"""本机签名、构建和安装。分步发布可先 build，再部署中继，最后 install。"""
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+BUILD = ROOT / "build/selfhost"
+TEAM = "2UPMU92PCA"
+PROJECT = (ROOT / "project.yml").read_text()
+
+
+def setting(key):
+    return re.search(rf"^ +{key}: ([A-Za-z0-9]+)$", PROJECT, re.M)[1]
+
+
+NAME = setting("APP_NAME")
+BUNDLE = "hk.0s." + setting("APP_ID")
+STATE = Path.home() / "Library/Application Support" / NAME
+PIN = STATE / "iphone-udid"
+MAC = Path.home() / "Applications" / f"{NAME}.app"
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def run(*args, capture=False, **kwargs):
+    if capture:
+        kwargs["stdout"] = subprocess.PIPE
+    return subprocess.run(args, check=True, **kwargs).stdout
+
+
+def config():
+    # 当前配置为 JSON。含注释或不明确的配置必须先人工确认。
+    cfg = json.loads((ROOT / "relay/wrangler.jsonc").read_text())
+    env = cfg["vars"]["APNS_ENVIRONMENT"]
+    require(env in ("sandbox", "production") and cfg["vars"]["APNS_TOPIC"] == BUNDLE,
+            "Invalid APNs environment or topic")
+    require(cfg["routes"] == [{"pattern": "secure-apple-auth.0s.hk", "custom_domain": True}],
+            "Unexpected relay route")
+    return env
+
+
+def health(env):
+    url = "https://secure-apple-auth.0s.hk/health"
+    with urllib.request.urlopen(url, timeout=15) as response:
+        data = json.load(response)
+        require(response.geturl() == url and response.status == 200 and data.get("ok") is True
+                and data.get("environment") == env, "Relay unavailable or APNs environment mismatch")
+
+
+def phone(devices, pinned):
+    candidates = []
+    for device in devices:
+        props = device.get("properties", {})
+        hw = props.get("hardware", device.get("hardwareProperties", {}))
+        link = props.get("connection", device.get("connectionProperties", {}))
+        if (hw.get("platform") != "iOS" or hw.get("deviceType") != "iPhone"
+                or hw.get("reality") != "physical" or link.get("pairingState") != "paired"
+                or link.get("tunnelState") == "unavailable"):
+            continue
+        if pinned:
+            if hw.get("udid") != pinned:
+                continue
+        elif (link.get("transportType") != "localNetwork"
+              or (hw.get("marketingName") != "iPhone 17 Pro Max" and hw.get("productType") != "iPhone18,2")):
+            continue
+        candidates.append(hw["udid"])
+    require(len(candidates) == 1 and re.fullmatch("[0-9A-Fa-f-]+", candidates[0]),
+            "Expected one paired, reachable target iPhone. Check pairing, network and device lock.")
+    return candidates[0]
+
+
+def device():
+    with tempfile.TemporaryDirectory() as directory:
+        output = Path(directory) / "devices.json"
+        run("xcrun", "devicectl", "list", "devices", "--json-output", output,
+            stdout=subprocess.DEVNULL, timeout=60)
+        pinned = PIN.read_text().strip() if PIN.exists() else None
+        require(pinned != "", "Invalid iPhone pin")
+        return phone(json.loads(output.read_text())["result"]["devices"], pinned)
+
+
+def doctor(env):
+    for tool in ("xcodegen", "xcodebuild", "git", "go", "codesign", "security", "openssl", "ditto"):
+        require(shutil.which(tool), f"Missing tool: {tool}")
+    run("xcrun", "--find", "devicectl")
+    run("xcodebuild", "-version")
+    require(setting("DEVELOPMENT_TEAM") == TEAM, "Wrong development team in project")
+    identities = run("security", "find-identity", "-v", "-p", "codesigning", capture=True).decode()
+    require(any("Apple Development:" in line for line in identities.splitlines()),
+            "No valid Apple Development identity")
+    print(f"Local prerequisites OK. APNs: {env}. Device, provisioning and relay checked on install.")
+
+
+def verify(app, identifier, distribution=False):
+    run("codesign", "--verify", "--deep", "--strict", app)
+    info = run("codesign", "-dvv", app, capture=True, stderr=subprocess.STDOUT).decode().splitlines()
+    authority = "Apple Distribution" if distribution else "Apple Development"
+    require(f"Identifier={identifier}" in info and f"TeamIdentifier={TEAM}" in info
+            and any(line.startswith(f"Authority={authority}:") for line in info),
+            f"Unexpected identifier, team or signing certificate for {app.name}")
+    with tempfile.TemporaryDirectory() as directory:
+        prefix = directory + "/cert"
+        run("codesign", "-d", "--extract-certificates=" + prefix, app, stderr=subprocess.DEVNULL)
+        end = run("openssl", "x509", "-inform", "DER", "-in", prefix + "0", "-noout", "-enddate", capture=True)
+        return dt.datetime.strptime(end.decode().strip(), "notAfter=%b %d %H:%M:%S %Y GMT")
+
+
+def verify_app(app, target, env, udid):
+    if target == "mac":
+        return verify(app, BUNDLE + ".mac")
+    distribution = env == "production"
+    aps = "production" if distribution else "development"
+    widgets = list((app / "PlugIns").glob("*.appex"))
+    require(len(widgets) == 1, "Expected a single widget extension")
+    expires = []
+    for bundle, identifier in [(app, BUNDLE), (widgets[0], BUNDLE + ".widgets")]:
+        expires.append(verify(bundle, identifier, distribution))
+        entitlements = plistlib.loads(run("codesign", "-d", "--entitlements", ":-", bundle, capture=True,
+                                         stderr=subprocess.DEVNULL))
+        profile = plistlib.loads(run("security", "cms", "-D", "-i", bundle / "embedded.mobileprovision",
+                                    capture=True))
+        require(udid in profile.get("ProvisionedDevices", []) and TEAM in profile["TeamIdentifier"]
+                and entitlements["application-identifier"] == TEAM + "." + identifier,
+                "Provisioning profile does not match device or app")
+        if distribution:
+            require(not entitlements.get("get-task-allow") and not profile["Entitlements"].get("get-task-allow"),
+                    "Unexpected debug entitlement for distribution")
+        if bundle == app:
+            require(entitlements.get("aps-environment") == aps and profile["Entitlements"].get("aps-environment") == aps,
+                    f"Expected aps-environment={aps}")
+        expires.append(profile["ExpirationDate"])
+    return min(expires)
+
+
+def export(work):
+    archive = work / "phone.xcarchive"
+    options = work / "options.plist"
+    options.write_bytes(plistlib.dumps({"method": "release-testing", "destination": "export",
+                                        "signingStyle": "automatic", "teamID": TEAM}))
+    run("xcodebuild", "-exportArchive", "-archivePath", archive, "-exportPath", work / "export",
+        "-exportOptionsPlist", options, "-allowProvisioningUpdates")
+    ipa, = (work / "export").glob("*.ipa")
+    run("ditto", "-x", "-k", ipa, work / "unpacked")
+    return work / "unpacked/Payload" / f"{NAME}.app"
+
+
+def build(target, env, udid):
+    mac = target == "mac"
+    production = not mac and env == "production"
+    dest = "platform=macOS" if mac else f"platform=iOS,id={udid}"
+    scheme = "MacApp" if mac else "PhoneApp"
+    with tempfile.TemporaryDirectory(dir=BUILD) as directory:
+        work = Path(directory)
+        args = ["xcodebuild", "-project", f"{NAME}.xcodeproj", "-scheme", scheme, "-configuration", "Release",
+                "-destination", dest, "-derivedDataPath", work / "DerivedData", "-allowProvisioningUpdates",
+                f"DEVELOPMENT_TEAM={TEAM}", "CODE_SIGN_STYLE=Automatic", "CODE_SIGN_IDENTITY=Apple Development",
+                "CURRENT_PROJECT_VERSION=" + time.strftime("%Y%m%d.%H%M"), "-quiet"]
+        if not mac:
+            args.append("-allowProvisioningDeviceRegistration")
+        if production:
+            run(*args, "-archivePath", work / "phone.xcarchive", "archive")
+            product = export(work)
+        else:
+            run(*args, "build")
+            folder = "Release" if mac else "Release-iphoneos"
+            product = work / "DerivedData/Build/Products" / folder / f"{NAME}.app"
+        expires = verify_app(product, target, env, udid)
+        require(expires > dt.datetime.utcnow(), "Expired signing certificate or profile")
+        print(f"Verified {target} ({env}), signed until {expires} UTC")
+        staged = BUILD / target / product.name
+        staged.parent.mkdir(exist_ok=True)
+        if staged.exists():
+            shutil.rmtree(staged)
+        product.rename(staged)
+
+
+def process(command):
+    pattern = "^" + re.escape(str(MAC / "Contents/MacOS" / NAME)) + "( |$)"
+    result = subprocess.run([command, "-u", str(os.getuid()), "-f", pattern], stdout=subprocess.DEVNULL)
+    require(result.returncode in (0, 1), f"{command} failed")
+    return result.returncode == 0
+
+
+def install_mac(app):
+    MAC.parent.mkdir(exist_ok=True)
+    previous = MAC.with_name(f".{NAME}.previous")
+    if not MAC.exists() and previous.exists():
+        previous.rename(MAC)
+    if MAC.exists():
+        verify(MAC, BUNDLE + ".mac")
+    with tempfile.TemporaryDirectory(dir=MAC.parent) as directory:
+        staged = Path(directory) / MAC.name
+        run("ditto", app, staged)
+        verify(staged, BUNDLE + ".mac")
+        if previous.exists():
+            shutil.rmtree(previous)
+        process("pkill")
+        for _ in range(50):
+            if not process("pgrep"):
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("Previous Mac app did not quit")
+        if MAC.exists():
+            MAC.rename(previous)
+        try:
+            staged.rename(MAC)
+            os.utime(MAC)
+            run("open", MAC)
+            for _ in range(50):
+                time.sleep(0.2)
+                if process("pgrep"):
+                    time.sleep(1)
+                    require(process("pgrep"), "Mac app exited during launch")
+                    break
+            else:
+                raise RuntimeError("Mac app did not launch")
+        except BaseException:
+            if MAC.exists():
+                process("pkill")
+                MAC.rename(staged)
+            if previous.exists():
+                previous.rename(MAC)
+                run("open", MAC)
+            raise
+
+
+def install(target, env, udid):
+    app = BUILD / target / f"{NAME}.app"
+    expires = verify_app(app, target, env, udid)
+    require(expires > dt.datetime.utcnow(), "Expired signing certificate or profile")
+    if target == "mac":
+        install_mac(app)
+    else:
+        health(env)
+        require(device() == udid, "iPhone changed while building")
+        run("xcrun", "devicectl", "device", "install", "app", "--device", udid, app, "--timeout", "180")
+        if not PIN.exists():
+            temp = PIN.with_suffix(".tmp")
+            temp.write_text(udid + "\n")
+            temp.replace(PIN)
+        try:
+            run("xcrun", "devicectl", "device", "process", "launch", "--device", udid, BUNDLE, "--timeout", "30")
+        except subprocess.CalledProcessError:
+            print("Installed. Open the app manually on the unlocked iPhone.", file=sys.stderr)
+    (BUILD / (target + ".expiry")).write_text(expires.isoformat() + "Z\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Build and install signed local apps")
+    parser.add_argument("action", choices=("doctor", "mac", "ios", "build", "install", "release"))
+    parser.add_argument("target", choices=("mac", "ios"), nargs="?")
+    args = parser.parse_args()
+    action = args.action
+    if args.target and action not in ("build", "install"):
+        parser.error("only build and install accept a target")
+    os.chdir(ROOT)
+    env = config()
+    if action == "doctor":
+        doctor(env)
+        return
+    targets = [action] if action in ("mac", "ios") else [args.target] if args.target else ["mac", "ios"]
+    os.umask(0o077)
+    STATE.mkdir(parents=True, exist_ok=True)
+    BUILD.mkdir(parents=True, exist_ok=True)
+    with (STATE / "install.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        udid = device() if "ios" in targets else None
+        if action != "install":
+            run("xcodegen", "generate", "--quiet")
+            for target in targets:
+                build(target, env, udid)
+        if action == "release":
+            run(ROOT / "scripts/deploy-relay")
+            health(env)
+        if action != "build":
+            for target in targets:
+                install(target, env, udid)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"{error.cmd[0]} failed ({error.returncode})")
+    except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+        sys.exit(str(error))

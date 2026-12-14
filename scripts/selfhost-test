@@ -1,0 +1,204 @@
+"""只在工作区临时目录中运行，替身模拟 GitHub、签名、设备和应用进程。"""
+
+import contextlib
+import io
+import json
+from pathlib import Path
+import plistlib
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parent
+APP = runpy.run_path(str(SCRIPTS / "selfhost"))["main"].__globals__
+UPDATE = runpy.run_path(str(SCRIPTS / "selfhost-update"))["main"].__globals__
+SHA = "a" * 40
+
+
+class InstallerTests(unittest.TestCase):
+    def test_device_selection(self):
+        def sample(udid, transport="localNetwork", reality="physical", pairing="paired"):
+            return {"hardwareProperties": {"reality": reality, "deviceType": "iPhone", "platform": "iOS",
+                                           "productType": "iPhone18,2", "udid": udid},
+                    "connectionProperties": {"pairingState": pairing, "transportType": transport}}
+
+        devices = [sample("01", "none"), sample("02", reality="simulated"),
+                   sample("03", pairing="unpaired"), sample("04")]
+        self.assertEqual(APP["phone"](devices, None), "04")
+        with self.assertRaises(RuntimeError):
+            APP["phone"](devices + [sample("05")], None)
+        with self.assertRaises(RuntimeError):
+            APP["phone"](devices, "05")
+        self.assertEqual(APP["phone"](devices + [sample("05", "wired")], "05"), "05")
+
+    def test_command_output(self):
+        self.assertIsNone(APP["run"]("/usr/bin/true", stdout=subprocess.DEVNULL))
+        self.assertEqual(APP["run"]("/bin/echo", "ok", capture=True), b"ok\n")
+
+    def test_launch_failure_restores_previous_app(self):
+        with tempfile.TemporaryDirectory(dir=SCRIPTS, prefix="selfhost-test-") as directory:
+            root = Path(directory)
+            installed, product = root / "old.app", root / "new.app"
+            for path in [installed, product]:
+                path.mkdir()
+                (path / "version").write_text(path.name)
+            launches = []
+
+            def command(tool, *args):
+                if tool == "ditto":
+                    shutil.copytree(*args)
+                else:
+                    launches.append((args[0] / "version").read_text())
+                    if len(launches) == 1:
+                        raise RuntimeError("Launch failure")
+
+            with patch.dict(APP, MAC=installed, process=lambda _: False, run=command, verify=lambda *_: None):
+                with self.assertRaises(RuntimeError):
+                    APP["install_mac"](product)
+                self.assertEqual((installed / "version").read_text(), "old.app")
+                self.assertEqual(launches, ["new.app", "old.app"])
+
+    def test_signing_environment(self):
+        with tempfile.TemporaryDirectory(dir=SCRIPTS, prefix="selfhost-test-") as directory:
+            root = Path(directory)
+            (root / "PlugIns/Widgets.appex").mkdir(parents=True)
+            team = APP["TEAM"]
+            expiry = APP["dt"].datetime(2099, 1, 1)
+
+            def command(tool, *args, **kwargs):
+                if tool == "security":
+                    return plistlib.dumps({"ProvisionedDevices": ["04"], "TeamIdentifier": [team],
+                                          "Entitlements": {"aps-environment": environment}, "ExpirationDate": expiry})
+                identifier = APP["BUNDLE"] + (".widgets" if args[-1] != root else "")
+                return plistlib.dumps({"application-identifier": team + "." + identifier,
+                                      "aps-environment": environment})
+
+            with patch.dict(APP, run=command, verify=lambda *_: expiry):
+                for mode, environment in [("sandbox", "development"), ("production", "production")]:
+                    self.assertEqual(APP["verify_app"](root, "ios", mode, "04"), expiry)
+                    with self.assertRaises(RuntimeError):
+                        APP["verify_app"](root, "ios", mode, "09")
+                    other = "production" if mode == "sandbox" else "sandbox"
+                    with self.assertRaises(RuntimeError):
+                        APP["verify_app"](root, "ios", other, "04")
+
+
+class UpdateTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=SCRIPTS, prefix="selfhost-test-")
+        self.addCleanup(temp.cleanup)
+        home = Path(temp.name)
+        self.state = home / APP["NAME"]
+        self.state.mkdir()
+        self.mac = home / "Applications" / (APP["NAME"] + ".app")
+        repo = {"full_name": UPDATE["REPO"]}
+        self.run_data = {"repository": repo, "head_repository": repo, "status": "completed",
+                         "event": "push", "name": "Verify", "path": ".github/workflows/verify.yml",
+                         "head_branch": "main", "head_sha": SHA, "conclusion": "success"}
+        self.installs = []
+        self.offline = False
+        overrides = patch.dict(UPDATE, HOME=home, state_dir=lambda: self.state, get=self.response,
+                               checkout=lambda *_: None)
+        overrides.start()
+        self.addCleanup(overrides.stop)
+        command = patch.object(subprocess, "run", side_effect=self.command)
+        command.start()
+        self.addCleanup(command.stop)
+
+    def response(self, url):
+        if url.endswith("/branches/main"):
+            return {"name": "main", "commit": {"sha": SHA}}
+        return {"workflow_runs": [self.run_data]}
+
+    def command(self, args, cwd, check):
+        action, target = args[-2:]
+        if target == "ios" and self.offline:
+            raise subprocess.CalledProcessError(1, args)
+        if action == "install":
+            self.installs.append(target)
+            if target == "mac":
+                self.mac.mkdir(parents=True)
+            else:
+                (self.state / "iphone-udid").write_text("04")
+            work = cwd / "build/selfhost"
+            work.mkdir(parents=True, exist_ok=True)
+            (work / (target + ".expiry")).write_text("2099-01-01T00:00:00Z")
+
+    def invoke(self, *options):
+        with patch.object(sys, "argv", ["selfhost-update", *options]), patch.dict("os.environ"), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return UPDATE["main"]()
+
+    def test_reject_unverified_code(self):
+        for key, value in {"repository": {"full_name": "fork/example"}, "head_branch": "other",
+                           "head_sha": "b" * 40, "event": "pull_request", "name": "Other",
+                           "path": ".github/workflows/not-verify.yml", "conclusion": "failure"}.items():
+            with self.subTest(key=key), patch.dict(self.run_data, {key: value}):
+                self.assertEqual(self.invoke(), 1)
+                self.assertEqual(self.installs, [])
+
+    def test_fetch_race_stops_before_checkout(self):
+        args_seen = []
+
+        def git(args, **kwargs):
+            args_seen.append(args)
+            if "rev-parse" in args:
+                return ("b" * 40).encode()
+            return b""
+
+        checkout = runpy.run_path(str(SCRIPTS / "selfhost-update"))["checkout"]
+        with patch.object(subprocess, "check_output", side_effect=git), self.assertRaises(RuntimeError):
+            checkout(self.state, SHA)
+        self.assertTrue(any("fetch" in args for args in args_seen))
+        self.assertFalse(any("checkout" in args for args in args_seen))
+
+    def test_main_moved_before_install(self):
+        with patch.dict(UPDATE, approved=iter([SHA, "b" * 40]).__next__):
+            self.assertEqual(self.invoke(), 1)
+        self.assertEqual(self.installs, [])
+
+    def test_agent_uses_installed_copy(self):
+        plist = plistlib.loads(UPDATE["agent"](self.state))
+        self.assertEqual(plist["ProgramArguments"], ["/usr/bin/python3", "-I",
+                                                     str(self.state / "selfhost-update"), "--agent"])
+        self.assertEqual(plist["WatchPaths"], [str(self.state / "check-now")])
+        self.assertTrue(plist["RunAtLoad"])
+        self.assertEqual(plist["StartInterval"], 1800)
+
+    def test_menu_check_then_update(self):
+        self.run_data["event"] = "workflow_dispatch"
+        request = self.state / "check-now"
+        request.write_text("check\n")
+        self.assertEqual(self.invoke("--agent"), 0)
+        self.assertFalse(request.exists())
+        self.assertEqual(self.installs, [])
+        request.write_text("update\n")
+        self.assertEqual(self.invoke("--agent"), 0)
+        self.assertEqual(self.installs, ["mac", "ios"])
+        status = (self.state / "update-status.txt").read_text().splitlines()
+        self.assertTrue(status[0].startswith("Updated"))
+        self.assertRegex(status[1], r"^Last success: 20.*Z$")
+        self.assertRegex(status[2], r"^Last check: 20.*Z$")
+
+    def test_retry_then_renew(self):
+        self.offline = True
+        self.assertEqual(self.invoke(), 1)
+        self.assertEqual(self.installs, ["mac"])
+        self.offline = False
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(self.installs, ["mac", "ios"])
+        ledger = self.state / "updates.json"
+        records = json.loads(ledger.read_text())
+        records["ios"]["renew"] = 0
+        ledger.write_text(json.dumps(records))
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(self.installs, ["mac", "ios", "ios"])
+
+
+if __name__ == "__main__":
+    unittest.main()

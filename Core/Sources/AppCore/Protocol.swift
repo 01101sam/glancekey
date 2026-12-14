@@ -83,11 +83,18 @@ public struct PairingInvite: Codable, Equatable, Sendable {
         return components.url!
     }
 
-    /// Accepts the pairing URL or just the code that follows `d=`.
+    /// 上层只接受自建中继的邀请码，包括粘贴的裸码。
     public init?(string: String) {
+        guard let invite = PairingInvite(wireCode: string), Brand.isHostedRelay(invite.relay),
+              Brand.isMachineID(invite.machineId) else { return nil }
+        self = invite
+    }
+
+    /// 保留本地命令行测试和跨语言协议样例的原始解码入口。
+    package init?(wireCode string: String) {
         var code = string.trimmingCharacters(in: .whitespacesAndNewlines)
         if let components = URLComponents(string: code), components.scheme == Brand.urlScheme {
-            guard let value = components.queryItems?.first(where: { $0.name == "d" })?.value else { return nil }
+            guard components.host == "pair", let value = components.queryItems?.first(where: { $0.name == "d" })?.value else { return nil }
             code = value
         }
         guard let data = Data(base64URLEncoded: code),

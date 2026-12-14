@@ -83,11 +83,8 @@ final class LiveCardController {
     /// Whether iOS lets the app show Live Activities (Settings › <app> › Live Activities).
     var isAllowed: Bool { ActivityAuthorizationInfo().areActivitiesEnabled }
 
-    /// The relay the card is on. One relay pushes the whole card, so it only lists the computers on that relay: ours if
-    /// any computer uses it, else the first computer's. Computers on another relay notify as usual.
     var relay: URL? {
-        let machines = PhoneModel.shared.machines
-        return machines.first { Brand.isHostedRelay($0.relay) }?.relay ?? machines.first?.relay
+        PhoneModel.shared.machines.isEmpty ? nil : Brand.relay
     }
 
     func isOnCard(_ machine: PairedMachine) -> Bool {
@@ -285,7 +282,7 @@ final class LiveCardController {
         defaults.set(Date(), forKey: Defaults.staleTriedAt)
         var left: [String] = []
         for string in stale {
-            guard let url = URL(string: string) else { continue }
+            guard let url = URL(string: string), Brand.isHostedRelay(url) else { continue }
             if await !post(Registration(secret: secret, on: false, key: key, computers: []), to: url) { left.append(string) }
         }
         // Added meanwhile, or taken off because the card is back there.
@@ -302,7 +299,7 @@ final class LiveCardController {
         // The app may be in the background, woken for a new card.
         let task = UIApplication.shared.beginBackgroundTask(withName: "Lock screen card")
         defer { UIApplication.shared.endBackgroundTask(task) }
-        guard let (_, response) = try? await URLSession.shared.data(for: request) else { return false }
+        guard let (_, response) = try? await RelayClient.relaySession.data(for: request) else { return false }
         return (response as? HTTPURLResponse)?.statusCode == 200
     }
 

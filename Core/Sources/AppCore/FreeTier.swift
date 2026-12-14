@@ -1,9 +1,6 @@
 import Foundation
 
-/// What the App Store app allows without the subscription, on the relay we host (`Brand.hostedRelayHosts`): this many
-/// computers, and this many unlocks and approvals a day, all computers together. The relay says how many
-/// (`GET /v1/limits`, relay/src/index.ts), so they can change without an app update. Copies of the app people build
-/// themselves, and computers on a relay of their own, have no limits.
+/// App Store 版本在托管中继上的设备数量及每日操作次数限制。自行编译安装的版本不限次。
 public struct FreeLimits: Codable, Equatable, Sendable {
     /// nil: no limit.
     public var computers: Int?

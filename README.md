@@ -1,5 +1,7 @@
 # GlanceKey
 
+> 这是个人自建分支。Mac 和 iPhone 只连接自建中继。初次安装、更新和撤销请看[自建说明](SELFHOST.md)。下方保留上游使用说明，官方安装包、订阅与发布步骤不适用于这个分支。
+
 Unlock your Mac and your Linux machine with Face ID on your iPhone, from anywhere, on any network. iPhones with Touch ID instead (iPhone Duo, iPhone SE) use Touch ID wherever this says Face ID.
 
 ```

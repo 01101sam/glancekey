@@ -1,6 +1,6 @@
 name: GlanceKey
 options:
-  bundleIdPrefix: nl.dinkelworks
+  bundleIdPrefix: hk.0s
   deploymentTarget:
     iOS: "17.0"
     macOS: "14.0"
@@ -11,7 +11,7 @@ settings:
     # the URL scheme; the scripts read both from here (scripts/brand.sh).
     APP_NAME: GlanceKey
     APP_ID: glancekey
-    DEVELOPMENT_TEAM: U78YQGE72M
+    DEVELOPMENT_TEAM: 2UPMU92PCA
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.0"
     # The Mac app's and the Linux program's version (scripts/release.sh). The iPhone app has its own, IPHONE_VERSION,
@@ -49,7 +49,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: $(APP_NAME)
-        PRODUCT_BUNDLE_IDENTIFIER: nl.dinkelworks.$(APP_ID).mac
+        PRODUCT_BUNDLE_IDENTIFIER: hk.0s.$(APP_ID).mac
         CODE_SIGN_IDENTITY: Apple Development
         # Not sandboxed: it posts keyboard events to the lock screen.
         ENABLE_APP_SANDBOX: NO
@@ -104,12 +104,9 @@ targets:
         # Only encryption built into iOS (HTTPS, and CryptoKit for the signing keys and the sealed password's key),
         # which is exempt from export documentation, so App Store Connect doesn't ask about it for every upload.
         ITSAppUsesNonExemptEncryption: false
-        # The relay is HTTPS; plain HTTP is only allowed to local addresses, for a relay running with `wrangler dev`.
-        NSAppTransportSecurity:
-          NSAllowsLocalNetworking: true
         CFBundleURLTypes:
           - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
-            CFBundleURLSchemes: [$(APP_ID)]
+            CFBundleURLSchemes: [$(PRODUCT_BUNDLE_IDENTIFIER)]
         UILaunchScreen: {}
         # The lock screen card (iOS/Shared/LiveCard.swift). Frequent updates: it follows the computers locking and
         # unlocking, which the relay pushes as they happen.
@@ -121,15 +118,14 @@ targets:
     entitlements:
       path: iOS/PhoneApp.entitlements
       properties:
-        # Notifications through Apple's push service, which the relay sends. Signing turns this into
-        # "production" for TestFlight and the App Store; the relay tries both.
+        # 开发签名使用沙盒，分发签名使用生产环境，中继须与签名环境一致。
         aps-environment: development
         # A waiting sudo is worth a notification during a Focus.
         com.apple.developer.usernotifications.time-sensitive: true
     settings:
       base:
         PRODUCT_NAME: $(APP_NAME)
-        PRODUCT_BUNDLE_IDENTIFIER: nl.dinkelworks.$(APP_ID)
+        PRODUCT_BUNDLE_IDENTIFIER: hk.0s.$(APP_ID)
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # iPhone only: no Mac or Vision Pro run destinations in Xcode. Whether the App Store offers the app there is a
@@ -157,6 +153,6 @@ targets:
     settings:
       base:
         PRODUCT_NAME: Widgets
-        PRODUCT_BUNDLE_IDENTIFIER: nl.dinkelworks.$(APP_ID).widgets
+        PRODUCT_BUNDLE_IDENTIFIER: hk.0s.$(APP_ID).widgets
         TARGETED_DEVICE_FAMILY: "1"
         SKIP_INSTALL: YES

@@ -10,7 +10,7 @@ final class Store: ObservableObject {
     static let shared = Store()
 
     /// One subscription in two lengths, as set up in App Store Connect (and in Unlimited.storekit, for testing in Xcode).
-    static let productIDs = ["yearly", "monthly"].map { "nl.dinkelworks.\(Brand.id).unlimited.\($0)" }
+    static let productIDs = ["yearly", "monthly"].map { "\(Brand.bundleID).unlimited.\($0)" }
     /// Apple's standard terms for apps, which the subscription uses.
     static let terms = URL(string: "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/")!
 
@@ -69,7 +69,7 @@ final class Store: ObservableObject {
         if let checked = defaults.object(forKey: Defaults.limitsCheckedAt) as? Date, Date.now.timeIntervalSince(checked) < 6 * 3600 { return }
         let request = URLRequest(url: Brand.relay.appending(path: "v1/limits"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         // Without an answer, the limits stay what they were.
-        guard let (data, response) = try? await URLSession(configuration: .ephemeral).data(for: request),
+        guard let (data, response) = try? await RelayClient.relaySession.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let fetched = try? JSONDecoder().decode(FreeLimits.self, from: data) else { return }
         limits = fetched

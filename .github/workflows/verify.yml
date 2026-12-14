@@ -1,0 +1,96 @@
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      upstream:
+        type: string
+        required: true
+      tree:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  apple:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Stage the proposed merge
+        if: inputs.upstream != ''
+        env:
+          UPSTREAM: ${{ inputs.upstream }}
+          TREE: ${{ inputs.tree }}
+        run: python3 .github/upstream.py stage
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Check build tools
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! command -v xcodegen; then brew install xcodegen; fi
+      - name: Run Swift and Go tests
+        run: |
+          scripts/check-brand.sh
+          make test-selfhost
+          swift test --package-path Core
+          cd linux
+          go vet ./...
+          GOOS=linux go vet ./...
+          go test ./...
+      - name: Build unsigned apps, widget and Mac helpers
+        shell: zsh -e {0}
+        run: |
+          source scripts/brand.sh
+          xcodegen generate
+          for target in MacApp:macOS PhoneApp:iOS; do
+            xcodebuild -project "$APP_NAME.xcodeproj" -scheme "${target%:*}" \
+              -configuration Release -destination "generic/platform=${target#*:}" \
+              -derivedDataPath "$RUNNER_TEMP/build" CODE_SIGNING_ALLOWED=NO build
+          done
+          helpers="$RUNNER_TEMP/build/Build/Products/Release/$APP_NAME.app/Contents/Helpers"
+          for helper in "$APP_ID-agent" "pam_$APP_ID.so.2" pam-check; do
+            archs=" $(lipo -archs "$helpers/$helper") "
+            [[ $archs == *" arm64 "* && $archs == *" x86_64 "* ]] || exit 1
+          done
+
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Stage the proposed merge
+        if: inputs.upstream != ''
+        env:
+          UPSTREAM: ${{ inputs.upstream }}
+          TREE: ${{ inputs.tree }}
+        run: python3 .github/upstream.py stage
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Test upstream sync policy
+        run: python3 -B .github/test_upstream.py
+      - name: Test and type-check the relay
+        working-directory: relay
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          npm ci --no-fund --no-audit
+          npm test
+          npm run typecheck

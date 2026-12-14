@@ -36,6 +36,7 @@ struct MenuView: View {
 
             Divider()
             HStack {
+                SelfHostUpdates()
                 Spacer()
                 Button("Quit \(Brand.name)") { NSApp.terminate(nil) }
             }

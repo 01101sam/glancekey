@@ -42,8 +42,6 @@ final class AppModel: ObservableObject {
         static let devices = "pairedDevices"
         static let keepAwake = "keepAwakeOnPower"
         static let didSetUpLoginItem = "didSetUpLoginItem"
-        /// Override with `defaults write nl.dinkelworks.<Brand.id>.mac relayURL http://localhost:8787` for testing.
-        static let relayURL = "relayURL"
         static let fillsPasswordDialogs = "fillsPasswordDialogs"
         static let approvalWait = "approvalWait"
     }
@@ -52,7 +50,7 @@ final class AppModel: ObservableObject {
 
     let machineId: String
     let machineName = (SCDynamicStoreCopyComputerName(nil, nil) as String?) ?? Host.current().localizedName ?? "Mac"
-    let relay: URL
+    let relay = Brand.relay
 
     @Published private(set) var devices: [PairedDevice]
     @Published private(set) var relayState = RelayConnection.State.offline("Starting…")
@@ -113,10 +111,9 @@ final class AppModel: ObservableObject {
             machineId = UUID().uuidString
             defaults.set(machineId, forKey: Defaults.machineId)
         }
-        relay = defaults.string(forKey: Defaults.relayURL).flatMap(URL.init(string:)) ?? Brand.relay
         devices = defaults.data(forKey: Defaults.devices).flatMap { try? JSONDecoder().decode([PairedDevice].self, from: $0) } ?? []
         keepAwakeOnPower = defaults.object(forKey: Defaults.keepAwake) as? Bool ?? true
-        fillsPasswordDialogs = defaults.object(forKey: Defaults.fillsPasswordDialogs) as? Bool ?? true
+        fillsPasswordDialogs = defaults.bool(forKey: Defaults.fillsPasswordDialogs)
         approvalWait = (defaults.object(forKey: Defaults.approvalWait) as? Int).flatMap { ApprovalWait.choices.contains($0) ? $0 : nil }
             ?? ApprovalWait.choices[0]
         authenticator = Authenticator(machineId: machineId)
@@ -168,7 +165,7 @@ final class AppModel: ObservableObject {
             }
             return
         }
-        let connection = RelayConnection(relay: relay, machineId: machineId, secret: secret) { [weak self] path, body in
+        let connection = RelayConnection(machineId: machineId, secret: secret) { [weak self] path, body in
             guard let self else { return (503, Data()) }
             return await self.handle(path: path, body: body)
         }
@@ -593,7 +590,7 @@ final class AppModel: ObservableObject {
     private func setUpLoginItemOnFirstLaunch() {
         guard !UserDefaults.standard.bool(forKey: Defaults.didSetUpLoginItem) else { return }
         UserDefaults.standard.set(true, forKey: Defaults.didSetUpLoginItem)
-        setLaunchAtLogin(true)
+        if SMAppService.mainApp.status == .notRegistered { setLaunchAtLogin(true) }
     }
 
     // MARK: - Pairing

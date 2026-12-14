@@ -17,7 +17,7 @@ struct State: Codable {
 
     var client: RelayClient {
         let relay = ProcessInfo.processInfo.environment["FAKE_PHONE_RELAY"].flatMap(URL.init(string:)) ?? relay
-        return RelayClient(relay: relay, machineId: machineId)
+        return RelayClient(testRelay: relay, machineId: machineId)
     }
 }
 
@@ -145,14 +145,14 @@ case "approve", "approve-tampered", "deny":
     }
 
 case "pair":
-    guard arguments.count >= 2, let invite = PairingInvite(string: arguments[1]) else { fail("invalid pairing code\n\(usage)", code: 64) }
+    guard arguments.count >= 2, let invite = PairingInvite(wireCode: arguments[1]) else { fail("invalid pairing code\n\(usage)", code: 64) }
     let key = P256.Signing.PrivateKey()
     // --old-app pairs like an app from before sealed passwords, without a password key.
     let passwordKey = invite.wantsPasswordKey == true && !arguments.contains("--old-app") ? P256.KeyAgreement.PrivateKey() : nil
     let deviceId = UUID().uuidString
     do {
-        let client = ProcessInfo.processInfo.environment["FAKE_PHONE_RELAY"].flatMap(URL.init(string:))
-            .map { RelayClient(relay: $0, machineId: invite.machineId) } ?? RelayClient(invite: invite)
+        let relay = ProcessInfo.processInfo.environment["FAKE_PHONE_RELAY"].flatMap(URL.init(string:)) ?? invite.relay
+        let client = RelayClient(testRelay: relay, machineId: invite.machineId)
         let response = try await client.pair(invite: invite, deviceId: deviceId, deviceName: "fake-phone",
                                              publicKey: key.publicKey.x963Representation,
                                              passwordKey: passwordKey?.publicKey.x963Representation)

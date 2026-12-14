@@ -1,0 +1,57 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '17 20 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: upstream-main
+
+jobs:
+  plan:
+    if: github.repository == '01101sam/glancekey' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      upstream: ${{ steps.merge.outputs.upstream }}
+      tree: ${{ steps.merge.outputs.tree }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: merge
+        run: python3 .github/upstream.py plan
+
+  validate:
+    needs: plan
+    if: needs.plan.outputs.tree != ''
+    uses: ./.github/workflows/verify.yml
+    with:
+      upstream: ${{ needs.plan.outputs.upstream }}
+      tree: ${{ needs.plan.outputs.tree }}
+
+  publish:
+    needs: [plan, validate]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      # 写权限只用于原始 main 上的脚本。此作业不检出候选树。
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Publish validated resources or record manual review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM: ${{ needs.plan.outputs.upstream }}
+          TREE: ${{ needs.plan.outputs.tree }}
+          VALIDATION: ${{ needs.validate.result }}
+        run: python3 .github/upstream.py publish

@@ -13,13 +13,13 @@ final class RelayConnection: NSObject, URLSessionWebSocketDelegate {
 
     typealias Handler = (_ path: String, _ body: Data) async -> (status: Int, body: Data)
 
-    private let relay: URL
     private let machineId: String
     private let secret: String
     private let handler: Handler
     var onStateChange: ((State) -> Void)?
 
-    private lazy var session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
+    private lazy var session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
+    private var pendingHandshake: AgentHandshake?
     private var task: URLSessionWebSocketTask?
     private var generation = 0
     private var failures = 0
@@ -34,8 +34,7 @@ final class RelayConnection: NSObject, URLSessionWebSocketDelegate {
     /// The relay answers every ping, so this much silence means the connection is dead (e.g. after sleep).
     private static let silenceLimit: TimeInterval = 50
 
-    init(relay: URL, machineId: String, secret: String, handler: @escaping Handler) {
-        self.relay = relay
+    init(machineId: String, secret: String, handler: @escaping Handler) {
         self.machineId = machineId
         self.secret = secret
         self.handler = handler
@@ -48,12 +47,12 @@ final class RelayConnection: NSObject, URLSessionWebSocketDelegate {
         generation += 1
         let generation = generation
 
-        var components = URLComponents(url: relay.appendingPathComponent("v1/agent/\(machineId)"), resolvingAgainstBaseURL: false)!
-        components.scheme = relay.scheme == "http" ? "ws" : "wss"
-        var request = URLRequest(url: components.url!, timeoutInterval: 15)
-        request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
-
-        let task = session.webSocketTask(with: request)
+        guard let handshake = AgentHandshake(machineId: machineId, secret: secret) else {
+            state = .offline("Invalid machine ID")
+            return
+        }
+        pendingHandshake = handshake
+        let task = session.webSocketTask(with: handshake.request)
         self.task = task
         state = .connecting
         lastHeardAt = Date()
@@ -121,6 +120,7 @@ final class RelayConnection: NSObject, URLSessionWebSocketDelegate {
         guard generation == self.generation else { return }
         heartbeat?.invalidate()
         task?.cancel(with: .goingAway, reason: nil)
+        pendingHandshake = nil
         state = .offline(reason)
         let delays: [UInt64] = [1, 2, 5, 10, 30]
         let delay = delays[min(failures, delays.count - 1)]
@@ -132,9 +132,16 @@ final class RelayConnection: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
+    nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                                newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
     nonisolated func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
         MainActor.assumeIsolated {
-            guard webSocketTask === task else { return }
+            guard webSocketTask === task, state == .connecting else { return }
+            pendingHandshake?.didConnect()
+            pendingHandshake = nil
             failures = 0
             state = .connected
         }

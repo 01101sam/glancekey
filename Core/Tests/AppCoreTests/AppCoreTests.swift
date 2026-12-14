@@ -130,7 +130,7 @@ struct AuthenticatorTests {
 
 struct ProtocolTests {
     @Test func inviteRoundTripsThroughURLAndBareCode() throws {
-        let invite = PairingInvite(machineId: "m", machineName: "Ruben’s MacBook Pro", platform: "macOS",
+        let invite = PairingInvite(machineId: "machine-1", machineName: "Ruben’s MacBook Pro", platform: "macOS",
                                    relay: Brand.relay, token: randomToken())
         #expect(PairingInvite(string: invite.url.absoluteString) == invite)
         let code = try #require(URLComponents(url: invite.url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value)
@@ -215,7 +215,7 @@ struct ProtocolTests {
 
     // The same JSON is in the Go tests (TestSealedPasswordJSONMatchesSwift), so both sides use the same field names.
     @Test func sealedPasswordJSON() throws {
-        let invite = try #require(PairingInvite(string: Data(#"{"v":2,"machineId":"m","machineName":"n","platform":"linux","relay":"https://r","token":"t","wantsPasswordKey":true}"#.utf8).base64URLEncodedString()))
+        let invite = try #require(PairingInvite(wireCode: Data(#"{"v":2,"machineId":"m","machineName":"n","platform":"linux","relay":"https://r","token":"t","wantsPasswordKey":true}"#.utf8).base64URLEncodedString()))
         #expect(invite.wantsPasswordKey == true)
         let hello = try JSONDecoder().decode(HelloResponse.self, from: Data(#"{"machineId":"m","machineName":"n","nonce":"x","wantsPasswordKey":true,"sealedPassword":{"sealKey":"S","sessionKey":"T"}}"#.utf8))
         #expect(hello.wantsPasswordKey == true && hello.sealedPassword == SealedPasswordChallenge(sealKey: "S", sessionKey: "T"))
