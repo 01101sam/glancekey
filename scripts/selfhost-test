@@ -20,6 +20,21 @@ SHA = "a" * 40
 
 
 class InstallerTests(unittest.TestCase):
+    def test_installer_requests_live_health_as_updater(self):
+        def endpoint(request, timeout):
+            if isinstance(request, str) or request.get_header("User-agent") != UPDATE["LABEL"]:
+                raise PermissionError("Unidentified installation client")
+            self.assertEqual(request.get_header("Cache-control"), "no-cache")
+            result = io.BytesIO(b'{"ok":true,"environment":"production"}')
+            result.status = 200
+            result.geturl = lambda: request.full_url
+            return result
+
+        with patch("urllib.request.urlopen", side_effect=endpoint):
+            APP["health"]("production")
+            with self.assertRaises(RuntimeError):
+                APP["health"]("sandbox")
+
     def test_device_selection(self):
         def sample(udid, transport="localNetwork", reality="physical", pairing="paired"):
             return {"hardwareProperties": {"reality": reality, "deviceType": "iPhone", "platform": "iOS",
