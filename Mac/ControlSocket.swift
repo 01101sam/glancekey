@@ -45,9 +45,8 @@ final class ControlSocket {
             throw error
         }
 
-        let listener = listener
         let source = DispatchSource.makeReadSource(fileDescriptor: listener, queue: .global(qos: .userInitiated))
-        source.setEventHandler { [handler] in
+        source.setEventHandler { [handler, listener] in
             let client = accept(listener, nil, nil)
             guard client >= 0 else { return }
             var on: Int32 = 1
