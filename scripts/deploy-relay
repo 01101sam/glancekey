@@ -1,0 +1,146 @@
+#!/usr/bin/python3 -I
+"""安全部署中继，域名绑定永不替换已有来源或 DNS 记录。"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+RELAY = ROOT / "relay"
+PROJECT = (ROOT / "project.yml").read_text()
+NAME = re.search(r"^ +APP_NAME: ([A-Za-z0-9]+)$", PROJECT, re.M)[1]
+APP_ID = re.search(r"^ +APP_ID: ([A-Za-z0-9]+)$", PROJECT, re.M)[1]
+STATE = Path.home() / "Library/Application Support" / NAME
+CONFIG = STATE / "deployment.json"
+ENROLLMENT = STATE / "enrollment-token"
+APP = f"hk.0s.{APP_ID}.mac"
+DOMAIN = "secure-apple-auth.0s.hk"
+WORKER = APP_ID + "-relay"
+WRANGLER = ["node", "node_modules/wrangler/bin/wrangler.js"]
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def save(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", dir=STATE, delete=False) as f:
+        f.write(value)
+    os.replace(f.name, path)
+
+
+def machine():
+    result = subprocess.run(["defaults", "read", APP, "machineId"], capture_output=True, text=True)
+    if result.returncode == 0:
+        return str(uuid.UUID(result.stdout.strip())).upper()
+    device = str(uuid.uuid4()).upper()
+    subprocess.run(["defaults", "write", APP, "machineId", "-string", device], check=True)
+    return device
+
+
+def configure(args, env):
+    state = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+    require(args.account and re.fullmatch("[0-9a-f]{32}", args.account), "Specify target account ID")
+    require(not state or state["account"] == args.account, "Unexpected account change")
+    key = args.key.expanduser().resolve(strict=True)
+    match = re.fullmatch(r"AuthKey_([0-9A-Z]{10})[.]p8", key.name)
+    require(match and key.is_file() and not key.is_relative_to(ROOT), "Keep original APNs key outside the repository")
+    require(key.stat().st_mode & 0o077 == 0, "APNs key requires owner-only permissions")
+    subprocess.run(["openssl", "pkey", "-in", key, "-check", "-noout"], check=True, stdout=subprocess.DEVNULL)
+    state["account"] = args.account
+    state[env] = {"path": str(key), "kid": match[1]}
+    device = machine()
+    registrations = state.setdefault("machines", {})
+    if device not in registrations:
+        if not ENROLLMENT.exists():
+            save(ENROLLMENT, secrets.token_hex(32))
+        registrations[device] = hashlib.sha256(ENROLLMENT.read_bytes()).hexdigest()
+    save(CONFIG, json.dumps(state, indent=2))
+
+
+def api(token, path, method="GET", data=None):
+    request = urllib.request.Request("https://api.cloudflare.com/client/v4/" + path,
+        method=method, headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+        data=json.dumps(data).encode() if data else None)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            doc = json.load(response)
+    except urllib.error.HTTPError as error:
+        raise SystemExit(f"Cloudflare {method} {path.split('?')[0]}: HTTP {error.code}") from None
+    require(doc.get("success"), "Cloudflare operation failed")
+    return doc["result"]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--key", type=Path)
+    parser.add_argument("--account")
+    parser.add_argument("--prepare", action="store_true")
+    parser.add_argument("--bind-only", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    os.umask(0o077)
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cfg = json.loads((RELAY / "wrangler.jsonc").read_text())
+    env = cfg["vars"]["APNS_ENVIRONMENT"]
+    require(cfg["name"] == WORKER and cfg["routes"] == [{"pattern": DOMAIN, "custom_domain": True}]
+            and not cfg["workers_dev"] and not cfg["preview_urls"] and "account_id" not in cfg
+            and cfg["vars"]["APNS_TOPIC"] == APP[:-4] and env in ("sandbox", "production"),
+            "Unexpected deployment target")
+    if args.key:
+        configure(args, env)
+    require(CONFIG.is_file(), "Initialize with --key and --account first")
+    state = json.loads(CONFIG.read_text())
+    require(env in state and state["machines"], "Missing key or enrollment for this deployment")
+    if args.prepare:
+        return
+    os.chdir(RELAY)
+    account = state["account"]
+    os.environ["CLOUDFLARE_ACCOUNT_ID"] = account
+    if not Path(WRANGLER[1]).exists():
+        subprocess.run(["npm", "ci"], check=True)
+    token = json.loads(subprocess.check_output(WRANGLER + ["auth", "token", "--json"]))["token"]
+    zones = api(token, "zones?name=0s.hk&account.id=" + account)
+    require(len(zones) == 1 and zones[0]["account"]["id"] == account and zones[0]["status"] == "active",
+            "Wrong Cloudflare zone or account")
+    if not args.bind_only:
+        subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "."], check=True)
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        # 非交互模式的 Wrangler 会覆盖冲突记录，改用独立的保守绑定请求。
+        del cfg["routes"]
+        with tempfile.TemporaryDirectory() as directory:
+            location = Path(directory)
+            cfg["main"] = str(RELAY / "src/index.ts")
+            config = location / "wrangler.json"
+            config.write_text(json.dumps(cfg))
+            key = state[env]
+            secret_file = location / "secrets.json"
+            secret_file.write_text(json.dumps({
+                "APNS_KEY": Path(key["path"]).read_text(), "APNS_KEY_ID": key["kid"],
+                "APNS_TEAM_ID": "2UPMU92PCA", "ENROLLMENTS": json.dumps(state["machines"]),
+            }))
+            subprocess.run(WRANGLER + ["deploy", "--config", config, "--secrets-file", secret_file,
+                           "--tag", "gk-" + revision] + (["--dry-run"] if args.dry_run else []), check=True)
+    if not args.dry_run:
+        api(token, f"accounts/{account}/workers/scripts/{WORKER}/domains/records", "PUT", {
+            "override_scope": False, "override_existing_origin": False, "override_existing_dns_record": False,
+            "origins": [{"hostname": DOMAIN, "zone_id": zones[0]["id"]}],
+        })
+        print("Bound", DOMAIN)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError) as error:
+        sys.exit(str(error))

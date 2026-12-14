@@ -9,8 +9,7 @@ const source = await readFile(new URL("../src/index.ts", import.meta.url), "utf8
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 });
-// Requests to Apple's push service land here. Tokens starting with "dd" only exist in the sandbox, like those of
-// an app installed from Xcode.
+// 所有推送都留在本地。用固定的沙盒令牌模拟生产环境的拒绝响应。
 const apnsKey = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
 const pushes = [];
 async function apns(request) {
@@ -19,38 +18,60 @@ async function apns(request) {
   const token = url.pathname.split("/").pop();
   // Tokens starting with "dead" take a while, as Apple sometimes does.
   if (token.startsWith("dead")) await new Promise((resolve) => setTimeout(resolve, 800));
-  if (token.startsWith("dd") && url.host === "api.push.apple.com") {
+  if (token === "dd".repeat(32) && url.host === "api.push.apple.com") {
     return Response.json({ reason: "BadDeviceToken" }, { status: 400 });
   }
   return new Response(null, { status: 200 });
 }
 
-const relay = new Miniflare(convertV4MiniflareOptions({
-  modules: true,
-  script: outputText,
-  compatibilityDate: "2026-10-01",
-  durableObjects: {
-    MACHINES: { className: "Machine", useSQLite: true },
-    CARDS: { className: "Card", useSQLite: true },
-    RECIPIENTS: { className: "Recipient", useSQLite: true },
-  },
-  bindings: {
+// 只有测试进程持有这些临时登记令牌。各用例使用独立的机器。
+const ids = Array.from({ length: 64 }, () => crypto.randomUUID());
+const enrollment = new Map(ids.map((id) => [id, crypto.randomUUID()]));
+const newMachine = () => {
+  assert.ok(ids.length, "No test machine left");
+  return ids.pop();
+};
+const digest = (value) => createHash("sha256").update(value).digest("hex");
+function options(overrides = {}) {
+  const bindings = {
     APNS_KEY: apnsKey.privateKey.export({ type: "pkcs8", format: "pem" }),
     APNS_KEY_ID: "KEYID12345",
     APNS_TEAM_ID: "TEAMID1234",
     APNS_TOPIC: "com.example.app",
+    APNS_ENVIRONMENT: "production",
+    ENROLLMENTS: JSON.stringify(Object.fromEntries([...enrollment].map(([id, token]) => [id, digest(token)]))),
     FREE_LIMITS: { computers: 2, perDay: 15 },
-  },
-  outboundService: apns,
-}));
+    ...overrides,
+  };
+  for (const [name, value] of Object.entries(bindings)) if (value === undefined) delete bindings[name];
+  return convertV4MiniflareOptions({
+    modules: true,
+    script: outputText,
+    compatibilityDate: "2026-10-01",
+    durableObjects: {
+      MACHINES: { className: "Machine", useSQLite: true },
+      CARDS: { className: "Card", useSQLite: true },
+      RECIPIENTS: { className: "Recipient", useSQLite: true },
+    },
+    bindings,
+    outboundService: apns,
+  });
+}
+const relay = new Miniflare(options());
 after(() => relay.dispose());
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function connect(machineId, secret = "a".repeat(32)) {
-  const response = await relay.dispatchFetch(`http://localhost/v1/agent/${machineId}`, {
-    headers: { Upgrade: "websocket", Authorization: `Bearer ${secret}` },
+function handshake(instance, machineId, secret, token) {
+  const headers = { Upgrade: "websocket", Authorization: `Bearer ${secret}` };
+  if (token !== undefined) headers["X-Enrollment"] = token;
+  return instance.dispatchFetch(`http://localhost/v1/agent/${machineId}`, {
+    headers,
   });
+}
+
+async function connect(machineId, secret = "a".repeat(32), instance = relay) {
+  const response = await handshake(instance, machineId, secret, enrollment.get(machineId));
   assert.equal(response.status, 101);
   const socket = response.webSocket;
   socket.accept();
@@ -83,6 +104,101 @@ async function promptly(response) {
 }
 
 // The iPhone app reads this as FreeLimits (Core/Tests, FreeTierTests.limitsJSON).
+async function expectDenied(instance, machineId) {
+  const denied = await handshake(instance, machineId, "a".repeat(32), enrollment.get(machineId));
+  assert.equal(denied.status, 403);
+  for (const route of ["pair", "hello", "command"]) {
+    const response = await instance.dispatchFetch(`http://localhost/v1/m/${machineId}/${route}`, { method: "POST", body: "{}" });
+    assert.equal(response.status, 403);
+  }
+  assert.equal((await register(newCard(), { computers: [{ id: machineId, name: "Mac" }] }, instance)).status, 403);
+}
+
+test("missing, malformed and revoked enrollments deny every machine route", { timeout: 10000 }, async (t) => {
+  const id = newMachine();
+  const instance = new Miniflare(options());
+  t.after(() => instance.dispose());
+  const socket = await connect(id, undefined, instance);
+  socket.close(1000);
+  await expectDenied(relay, "constructor");
+  await instance.setOptions(options({ ENROLLMENTS: JSON.stringify({ [newMachine()]: digest("other") }) }));
+  await expectDenied(instance, id);
+  assert.equal((await instance.dispatchFetch("http://localhost/health")).status, 200);
+  for (const ENROLLMENTS of [undefined, "", "{", "{}", "[]", "null",
+    JSON.stringify({ [id]: digest(enrollment.get(id)), "another-id": "invalid" })]) {
+    await instance.setOptions(options({ ENROLLMENTS }));
+    await expectDenied(instance, id);
+    const health = await instance.dispatchFetch("http://localhost/health");
+    assert.equal(health.status, 503);
+  }
+  const replacement = crypto.randomUUID();
+  await instance.setOptions(options({ ENROLLMENTS: JSON.stringify({ [id]: digest(replacement) }) }));
+  assert.equal((await handshake(instance, id, "b".repeat(32), replacement)).status, 403);
+  const resumed = await handshake(instance, id, "a".repeat(32));
+  assert.equal(resumed.status, 101);
+  resumed.webSocket.accept();
+  resumed.webSocket.close(1000);
+});
+
+test("a single enrollment binds one bearer even across racing connections", { timeout: 5000 }, async () => {
+  const id = newMachine(), token = enrollment.get(id);
+  const secrets = ["a".repeat(32), "b".repeat(32)];
+  for (const wrong of [undefined, "", enrollment.get(newMachine()), digest(token)]) {
+    assert.equal((await handshake(relay, id, secrets[0], wrong)).status, 403);
+  }
+  const attempts = await Promise.all(secrets.map((secret) => handshake(relay, id, secret, token)));
+  assert.deepEqual(attempts.map((r) => r.status).sort(), [101, 403]);
+  const winner = attempts.findIndex((r) => r.status === 101);
+  const socket = attempts[winner].webSocket;
+  socket.accept();
+  socket.close(1000);
+  assert.equal((await handshake(relay, id, secrets[1 - winner], token)).status, 403);
+  for (const retry of [token, undefined]) {
+    const response = await handshake(relay, id, secrets[winner], retry);
+    assert.equal(response.status, 101);
+    response.webSocket.accept();
+    response.webSocket.close(1000);
+  }
+});
+
+test("health checks local signing and explicit APNs configuration", { timeout: 10000 }, async (t) => {
+  const instance = new Miniflare(options());
+  t.after(() => instance.dispose());
+  const health = () => instance.dispatchFetch("http://localhost/health");
+  const ready = await health();
+  assert.equal(ready.status, 200);
+  assert.deepEqual(await ready.json(), { ok: true, environment: "production" });
+  for (const invalid of [{ APNS_ENVIRONMENT: undefined }, { APNS_ENVIRONMENT: "other" }, { APNS_KEY: "invalid" },
+    { APNS_KEY_ID: "" }, { APNS_TEAM_ID: "" }, { APNS_TOPIC: "" }]) {
+    await instance.setOptions(options(invalid));
+    const response = await health();
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { ok: false });
+  }
+});
+
+test("sandbox sends notifications and live activities only to the sandbox host", { timeout: 5000 }, async (t) => {
+  const instance = new Miniflare(options({ APNS_ENVIRONMENT: "sandbox" }));
+  t.after(() => instance.dispose());
+  const health = await instance.dispatchFetch("http://localhost/health");
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { ok: true, environment: "sandbox" });
+  const id = newMachine(), card = newCard(), updateToken = liveToken(), token = liveToken();
+  const response = await register(card, { computers: [{ id, name: "Mac" }], updateToken }, instance);
+  assert.equal(response.status, 200);
+  const socket = await connect(id, undefined, instance);
+  try {
+    socket.send(JSON.stringify({ notify: { machineName: "Mac", pushTokens: [token] } }));
+    socket.send(JSON.stringify({ card: { cards: [card.id], locked: true, approvals: [] } }));
+    await pushesFor(updateToken, 1);
+    for (const target of [token, updateToken]) {
+      assert.deepEqual((await pushesFor(target, 1)).map((push) => push.url.host), ["api.sandbox.push.apple.com"]);
+    }
+  } finally {
+    socket.close(1000);
+  }
+});
+
 test("the relay tells the app the free limits", { timeout: 5000 }, async () => {
   const response = await relay.dispatchFetch("http://localhost/v1/limits");
   assert.equal(response.status, 200);
@@ -90,7 +206,7 @@ test("the relay tells the app the free limits", { timeout: 5000 }, async () => {
 });
 
 test("an agent reply preserves its HTTP status and JSON body", { timeout: 5000 }, async () => {
-  const machineId = crypto.randomUUID();
+  const machineId = newMachine();
   const socket = await connect(machineId);
   try {
     const { response, request } = await pendingRequest(machineId, socket);
@@ -106,7 +222,7 @@ test("an agent reply preserves its HTTP status and JSON body", { timeout: 5000 }
 });
 
 test("oversized requests and too many waiting requests are refused", { timeout: 5000 }, async () => {
-  const machineId = crypto.randomUUID();
+  const machineId = newMachine();
   const socket = await connect(machineId);
   const waiting = [];
   try {
@@ -123,7 +239,7 @@ test("oversized requests and too many waiting requests are refused", { timeout: 
 });
 
 test("disconnecting an agent promptly fails its pending request", { timeout: 5000 }, async () => {
-  const machineId = crypto.randomUUID();
+  const machineId = newMachine();
   const socket = await connect(machineId);
   const { response } = await pendingRequest(machineId, socket);
   socket.close(1000);
@@ -133,7 +249,7 @@ test("disconnecting an agent promptly fails its pending request", { timeout: 500
 });
 
 test("replacing an agent fails old pending requests and routes new ones", { timeout: 5000 }, async () => {
-  const machineId = crypto.randomUUID();
+  const machineId = newMachine();
   const old = await connect(machineId);
   const { response: oldResponse } = await pendingRequest(machineId, old);
   const current = await connect(machineId);
@@ -159,8 +275,8 @@ async function pushesFor(token, count, wait = 2000) {
   return found;
 }
 
-test("a computer's notification is pushed through APNs, to the sandbox for Xcode installs", { timeout: 5000 }, async () => {
-  const machineId = crypto.randomUUID();
+test("production APNs never retries a rejected token in sandbox", { timeout: 5000 }, async () => {
+  const machineId = newMachine();
   const socket = await connect(machineId);
   const production = "ab".repeat(32), sandbox = "dd".repeat(32);
   try {
@@ -180,8 +296,9 @@ test("a computer's notification is pushed through APNs, to the sandbox for Xcode
     assert.ok(verify("sha256", Buffer.from(`${header}.${claims}`), { key: apnsKey.publicKey, dsaEncoding: "ieee-p1363" },
       Buffer.from(signature, "base64url")));
 
-    const tries = await pushesFor(sandbox, 2);
-    assert.deepEqual(tries.map((push) => push.url.host), ["api.push.apple.com", "api.sandbox.push.apple.com"]);
+    await pushesFor(sandbox, 1);
+    await sleep(100);
+    assert.deepEqual((await pushesFor(sandbox, 1)).map((push) => push.url.host), ["api.push.apple.com"]);
     assert.equal(pushes.filter((push) => push.url.pathname.includes("not-a-token")).length, 0);
   } finally {
     socket.close(1000);
@@ -189,7 +306,7 @@ test("a computer's notification is pushed through APNs, to the sandbox for Xcode
 });
 
 test("a computer can only send a few notifications a minute", { timeout: 5000 }, async () => {
-  const machineId = crypto.randomUUID();
+  const machineId = newMachine();
   const socket = await connect(machineId);
   const token = "ac".repeat(32);
   try {
@@ -203,7 +320,7 @@ test("a computer can only send a few notifications a minute", { timeout: 5000 },
 });
 
 test("a notification lasts as long as the request waits", { timeout: 5000 }, async () => {
-  const socket = await connect(crypto.randomUUID());
+  const socket = await connect(newMachine());
   const token = "b1".repeat(32), older = "b2".repeat(32);
   try {
     socket.send(JSON.stringify({ notify: { machineName: "Mac", pushTokens: [token], expiresIn: 900 } }));
@@ -220,7 +337,7 @@ test("a notification lasts as long as the request waits", { timeout: 5000 }, asy
 
 test("new machine ids can't send one iPhone more than a few notifications a minute", { timeout: 8000 }, async () => {
   const token = "a0".repeat(32);
-  const sockets = await Promise.all([1, 2, 3].map(() => connect(crypto.randomUUID())));
+  const sockets = await Promise.all([1, 2, 3].map(() => connect(newMachine())));
   try {
     for (const socket of sockets) {
       for (let i = 0; i < 6; i++) socket.send(JSON.stringify({ notify: { machineName: "Mac", pushTokens: [token] } }));
@@ -240,8 +357,8 @@ function newCard() {
   return { secret, id: createHash("sha256").update(secret).digest("hex") };
 }
 
-async function register(card, body) {
-  return relay.dispatchFetch(`http://localhost/v1/card/${card.id}`, {
+async function register(card, body, instance = relay) {
+  return instance.dispatchFetch(`http://localhost/v1/card/${card.id}`, {
     method: "POST",
     body: JSON.stringify({ secret: card.secret, on: true, key: "card-key-0123456789", ...body }),
   });
@@ -254,15 +371,37 @@ test("only the iPhone with the card's secret can register it", { timeout: 5000 }
   assert.equal((await relay.dispatchFetch("http://localhost/v1/card/not-a-card", { method: "POST", body: "{}" })).status, 400);
   assert.equal((await register({ ...card, secret: "x".repeat(40) }, { computers: [] })).status, 403);
   assert.equal((await register(card, { computers: [], key: "short" })).status, 400);
-  assert.equal((await register(card, { computers: [] })).status, 200);
+  assert.equal((await register(card, { computers: [] })).status, 400);
+  const computer = { id: newMachine(), name: "Mac" };
+  for (const id of ["bad id", crypto.randomUUID(), "constructor"]) {
+    assert.equal((await register(card, { computers: [computer, { id, name: "Unlisted" }] })).status, 403);
+  }
+  assert.equal((await register(card, { computers: [computer] })).status, 200);
+});
+
+test("an existing card omits a revoked computer on its next update", { timeout: 5000 }, async (t) => {
+  const instance = new Miniflare(options());
+  t.after(() => instance.dispose());
+  const id = newMachine(), card = newCard(), updateToken = liveToken();
+  const computers = [{ id, name: "Mac" }, { id: newMachine(), name: "Removed" }];
+  assert.equal((await register(card, { computers, updateToken }, instance)).status, 200);
+  await instance.setOptions(options({ ENROLLMENTS: JSON.stringify({ [id]: digest(enrollment.get(id)) }) }));
+  const socket = await connect(id, undefined, instance);
+  try {
+    socket.send(JSON.stringify({ card: { cards: [card.id], locked: true, approvals: [] } }));
+    const [push] = await pushesFor(updateToken, 1);
+    assert.deepEqual(push.body.aps["content-state"].computers, [{ id, name: "Mac", state: "locked" }]);
+  } finally {
+    socket.close(1000);
+  }
 });
 
 test("a computer's changes update the iPhone's card", { timeout: 10000 }, async () => {
   const card = newCard();
-  const machineId = crypto.randomUUID(), otherId = crypto.randomUUID();
+  const machineId = newMachine(), otherId = newMachine();
   const token = liveToken();
   const registered = await register(card, {
-    computers: [{ id: machineId, name: "Mac", state: "unknown" }, { id: otherId, name: "Omarchy", state: "locked" }, { id: "bad id", name: "x" }],
+    computers: [{ id: machineId, name: "Mac", state: "unknown" }, { id: otherId, name: "Omarchy", state: "locked" }],
     updateToken: token,
     startedAt: Date.now() / 1000,
   });
@@ -272,6 +411,7 @@ test("a computer's changes update the iPhone's card", { timeout: 10000 }, async 
   const waiting = { id: "a1", title: "sudo true", detail: "ruben on pts/1", expiresIn: 60 };
   socket.send(JSON.stringify({ card: { cards: [card.id, "not-a-card"], locked: true, approvals: [waiting] } }));
   const [push] = await pushesFor(token, 1);
+  assert.equal(push.url.host, "api.push.apple.com");
   assert.equal(push.headers.get("apns-push-type"), "liveactivity");
   assert.equal(push.headers.get("apns-topic"), "com.example.app.push-type.liveactivity");
   assert.equal(push.body.aps.event, "update");
@@ -301,7 +441,7 @@ test("a computer's changes update the iPhone's card", { timeout: 10000 }, async 
 
 test("an ended card starts again when a computer locks or asks for something", { timeout: 10000 }, async () => {
   const card = newCard();
-  const machineId = crypto.randomUUID();
+  const machineId = newMachine();
   const startToken = liveToken();
   assert.equal((await register(card, { computers: [{ id: machineId, name: "Mac", state: "unknown" }], startToken })).status, 200);
   const socket = await connect(machineId);
@@ -335,7 +475,7 @@ test("an ended card starts again when a computer locks or asks for something", {
 
 test("turning the card off ends it and drops the computer from it", { timeout: 10000 }, async () => {
   const card = newCard();
-  const machineId = crypto.randomUUID();
+  const machineId = newMachine();
   const token = liveToken();
   await register(card, { computers: [{ id: machineId, name: "Mac", state: "unknown" }], updateToken: token, startedAt: Date.now() / 1000 });
   const off = await relay.dispatchFetch(`http://localhost/v1/card/${card.id}`, { method: "POST", body: JSON.stringify({ secret: card.secret, on: false }) });
@@ -357,7 +497,7 @@ test("turning the card off ends it and drops the computer from it", { timeout: 1
 
 test("after the card is turned off, a computer's part isn't kept", { timeout: 10000 }, async () => {
   const card = newCard();
-  const machineId = crypto.randomUUID(), otherId = crypto.randomUUID();
+  const machineId = newMachine(), otherId = newMachine();
   await register(card, { computers: [{ id: machineId, name: "Mac", state: "unknown" }] });
   await relay.dispatchFetch(`http://localhost/v1/card/${card.id}`, { method: "POST", body: JSON.stringify({ secret: card.secret, on: false }) });
   const mac = await connect(machineId), other = await connect(otherId);
@@ -383,8 +523,8 @@ test("after the card is turned off, a computer's part isn't kept", { timeout: 10
 test("a computer the card doesn't list can't push it", { timeout: 10000 }, async () => {
   const card = newCard();
   const token = liveToken();
-  await register(card, { computers: [{ id: crypto.randomUUID(), name: "Mac", state: "unknown" }], updateToken: token, startedAt: Date.now() / 1000 });
-  const stranger = await connect(crypto.randomUUID());
+  await register(card, { computers: [{ id: newMachine(), name: "Mac", state: "unknown" }], updateToken: token, startedAt: Date.now() / 1000 });
+  const stranger = await connect(newMachine());
   try {
     stranger.send(JSON.stringify({ card: { cards: [card.id], locked: true, approvals: [{ id: "a1", title: "sudo x", detail: "", expiresIn: 60 }] } }));
     await sleep(1500);
@@ -396,7 +536,7 @@ test("a computer the card doesn't list can't push it", { timeout: 10000 }, async
 
 test("an expired request leaves the card, and the relay, by itself", { timeout: 10000 }, async () => {
   const card = newCard();
-  const machineId = crypto.randomUUID();
+  const machineId = newMachine();
   const token = liveToken();
   await register(card, { computers: [{ id: machineId, name: "Mac", state: "unknown" }], updateToken: token, startedAt: Date.now() / 1000 });
   const socket = await connect(machineId);
@@ -416,7 +556,7 @@ test("a new request lights up the iPhone through its card, or as a notification 
 
   // A running card alerts with a sound, once notifications are on.
   const card = newCard();
-  const machineId = crypto.randomUUID();
+  const machineId = newMachine();
   const token = liveToken(), pushToken = "ae".repeat(32);
   await register(card, { computers: [{ id: machineId, name: "Mac", state: "unknown" }], updateToken: token,
     startedAt: Date.now() / 1000, alerts: true, pushToken });
@@ -434,7 +574,7 @@ test("a new request lights up the iPhone through its card, or as a notification 
 
   // Without a card to show it, it comes as the regular notification.
   const bare = newCard();
-  const otherId = crypto.randomUUID();
+  const otherId = newMachine();
   const otherPushToken = "af".repeat(32);
   await register(bare, { computers: [{ id: otherId, name: "Omarchy", state: "unknown" }], alerts: true, pushToken: otherPushToken });
   const other = await connect(otherId);
@@ -450,7 +590,7 @@ test("a new request lights up the iPhone through its card, or as a notification 
 
 test("with notifications off, the card updates without lighting up the iPhone", { timeout: 10000 }, async () => {
   const card = newCard();
-  const machineId = crypto.randomUUID();
+  const machineId = newMachine();
   const token = liveToken();
   await register(card, { computers: [{ id: machineId, name: "Mac", state: "unknown" }], updateToken: token, startedAt: Date.now() / 1000 });
   const socket = await connect(machineId);
@@ -469,7 +609,7 @@ test("a card's alerts count toward what one iPhone may get", { timeout: 15000 },
   // iPhone to light up, each new request comes as a notification.
   const pushToken = "Ab".repeat(32);
   const machines = await Promise.all([0, 1, 2].map(async (i) => {
-    const card = newCard(), machineId = crypto.randomUUID();
+    const card = newCard(), machineId = newMachine();
     // Either case: APNs takes both, so the address mustn't get a second allowance.
     await register(card, { computers: [{ id: machineId, name: "Mac", state: "unknown" }], alerts: true,
       pushToken: i === 0 ? pushToken : pushToken.toLowerCase() });
@@ -491,7 +631,7 @@ test("a card's alerts count toward what one iPhone may get", { timeout: 15000 },
 
 test("a card turned off while a push is on its way stays off", { timeout: 10000 }, async () => {
   const card = newCard();
-  const machineId = crypto.randomUUID();
+  const machineId = newMachine();
   const startToken = "dead" + liveToken().slice(4), pushToken = "b0".repeat(32);
   await register(card, { computers: [{ id: machineId, name: "Mac", state: "unknown" }], startToken, alerts: true, pushToken });
   const socket = await connect(machineId);

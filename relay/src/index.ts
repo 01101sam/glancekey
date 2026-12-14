@@ -27,13 +27,15 @@ export interface Env {
   MACHINES: DurableObjectNamespace<Machine>;
   CARDS: DurableObjectNamespace<Card>;
   RECIPIENTS: DurableObjectNamespace<Recipient>;
+  /// Worker 密钥，按机器 ID 存放一次性登记令牌的 SHA-256 十六进制摘要。
+  ENROLLMENTS?: string;
   /// The APNs key (the .p8 file's contents), a secret: `npx wrangler secret put APNS_KEY < AuthKey_<id>.p8`.
   /// Without it the relay sends no notifications.
   APNS_KEY?: string;
-  /// The rest is in wrangler.jsonc: the key's ID, the Apple team that owns it and the iPhone app's bundle ID.
   APNS_KEY_ID?: string;
   APNS_TEAM_ID?: string;
   APNS_TOPIC?: string;
+  APNS_ENVIRONMENT?: string;
   /// What the App Store app allows without the subscription, on this relay (FreeLimits in
   /// Core/Sources/AppCore/FreeTier.swift): computers, and unlocks and approvals a day. In wrangler.jsonc, so the
   /// limits change with a deploy instead of an app update; null or left out is no limit. The iPhone counts its own use
@@ -67,16 +69,41 @@ const CARD_ID = /^[0-9a-f]{64}$/;
 /// Card updates a computer may send per minute. They come when it locks, unlocks or a request comes or goes.
 const MAX_CARD_UPDATES_PER_MINUTE = 30;
 
+/// 任何一项无效都拒绝整份配置。Map 的查询不会命中原型属性。
+function enrollments(env: Env): ReadonlyMap<string, string> {
+  const machines = new Map<string, string>();
+  if (typeof env.ENROLLMENTS !== "string" || !env.ENROLLMENTS) return machines;
+  try {
+    const data: unknown = JSON.parse(env.ENROLLMENTS);
+    if (!data || typeof data !== "object" || Array.isArray(data)) return machines;
+    for (const [id, digest] of Object.entries(data)) {
+      if (!MACHINE_ID.test(id) || typeof digest !== "string" || !/^[0-9a-f]{64}$/i.test(digest)) return new Map();
+      machines.set(id, digest.toLowerCase());
+    }
+  } catch {
+    return new Map();
+  }
+  return machines;
+}
+
+function forbidden(): Response {
+  return json(403, { error: "Access denied." });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/health") {
+      if (request.method !== "GET") return json(405, { error: "Use GET." });
+      return health(env);
+    }
     if (url.pathname === "/") return new Response(`${APP_NAME} relay\n`);
     if (url.pathname === "/v1/limits") return json(200, freeLimits(env.FREE_LIMITS));
 
     const card = url.pathname.match(/^\/v1\/card\/([^/]+)$/);
     if (card) {
       if (!CARD_ID.test(card[1])) return json(400, { error: "Invalid card id." });
-      return env.CARDS.get(env.CARDS.idFromName(card[1])).fetch(request);
+      return registerCard(request, env, card[1]);
     }
 
     const agent = url.pathname.match(/^\/v1\/agent\/([^/]+)$/);
@@ -84,6 +111,7 @@ export default {
     const machineId = agent?.[1] ?? phone?.[1];
     if (!machineId) return json(404, { error: "Not found." });
     if (!MACHINE_ID.test(machineId)) return json(400, { error: "Invalid machine id." });
+    if (!enrollments(env).has(machineId)) return forbidden();
 
     const machine = env.MACHINES.get(env.MACHINES.idFromName(machineId));
     return machine.fetch(request);
@@ -103,11 +131,13 @@ export class Machine extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    return url.pathname.startsWith("/v1/agent/") ? this.connectAgent(request, url) : this.forward(request, url);
+    const machineId = url.pathname.split("/")[3];
+    const digest = enrollments(this.env).get(machineId);
+    if (!digest) return forbidden();
+    return url.pathname.startsWith("/v1/agent/") ? this.connectAgent(request, machineId, digest) : this.forward(request, url);
   }
 
-  /// The first agent to connect for a machine id claims it with its secret; later connections must match.
-  private async connectAgent(request: Request, url: URL): Promise<Response> {
+  private async connectAgent(request: Request, machineId: string, digest: string): Promise<Response> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return json(426, { error: "Expected a WebSocket upgrade." });
     }
@@ -115,16 +145,17 @@ export class Machine extends DurableObject<Env> {
     if (!secret) return json(401, { error: "Missing agent secret." });
 
     const hash = await sha256(secret);
-    const claimed = await this.ctx.storage.get<string>("agentSecretHash");
-    if (claimed === undefined) {
-      await this.ctx.storage.put("agentSecretHash", hash);
-    } else if (!timingSafeEqual(claimed, hash)) {
-      return json(403, { error: "This machine id belongs to another agent." });
-    }
-    // The cards need the machine id, which the Durable Object only knows hashed. Kept once its computer connected, so
-    // requests for ids nobody has don't leave anything behind.
-    const machineId = url.pathname.split("/")[3];
-    if (await this.ctx.storage.get<string>("machineId") !== machineId) await this.ctx.storage.put("machineId", machineId);
+    const token = request.headers.get("X-Enrollment");
+    const canClaim = token && timingSafeEqual(await sha256(token), digest);
+    // 首次绑定与后续重连共用同一事务。即使首次响应丢失，重试也只能使用原凭据。
+    const accepted = await this.ctx.storage.transaction(async (txn) => {
+      const claimed = await txn.get<string>("agentSecretHash");
+      if (claimed !== undefined) return timingSafeEqual(claimed, hash);
+      if (!canClaim) return false;
+      await txn.put({ agentSecretHash: hash, machineId });
+      return true;
+    });
+    if (!accepted) return forbidden();
 
     // A reconnect replaces the previous connection, which is usually already dead.
     for (const socket of this.ctx.getWebSockets()) {
@@ -171,8 +202,15 @@ export class Machine extends DurableObject<Env> {
     });
   }
 
-  async webSocketMessage(_socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+  async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message !== "string") return;
+    const machineId = await this.ctx.storage.get<string>("machineId");
+    if (!machineId || !enrollments(this.env).has(machineId)) {
+      this.rejectPending(socket);
+      socket.close(1008, "Access denied");
+      return;
+    }
+    if (socket !== this.currentAgent()) return;
     let answer: { id?: unknown; status?: unknown; body?: unknown; notify?: unknown; card?: unknown };
     try {
       answer = JSON.parse(message);
@@ -262,12 +300,12 @@ export class Machine extends DurableObject<Env> {
   /// `entry` null: the computer is offline; undefined: it left the card.
   private async sendToCards(cards: string[], entry: CardEntry | null | undefined): Promise<void> {
     const machineId = await this.ctx.storage.get<string>("machineId");
-    if (!machineId || cards.length === 0) return;
+    if (!machineId || cards.length === 0 || !enrollments(this.env).has(machineId)) return;
     await Promise.all(cards.map(async (card) => {
       try {
         await this.env.CARDS.get(this.env.CARDS.idFromName(card)).update(machineId, entry);
-      } catch (error) {
-        console.log(`Couldn't update a card: ${error}`);
+      } catch {
+        console.log("Couldn't update a card.");
       }
     }));
   }
@@ -379,66 +417,78 @@ const CARD_RETENTION_MS = 90 * 24 * 3600_000;
 const LIVE_ACTIVITY_TOKEN = /^[0-9A-Fa-f]{32,1024}$/;
 const CARD_KEY = /^[A-Za-z0-9_-]{16,64}$/;
 
-/// One iPhone's lock screen card. The iPhone registers where to push it; the computers on it send their part.
+type CardRegistration = Omit<CardSettings, "startToken" | "updateToken"> & {
+  startToken?: string | null;
+  updateToken?: string | null;
+};
+
+/// 先在入口验证卡片密钥和整份机器列表，避免为无权登记的请求创建对象。
+async function registerCard(request: Request, env: Env, cardId: string): Promise<Response> {
+  if (request.method !== "POST") return json(405, { error: "Use POST." });
+  const allowed = enrollments(env);
+  if (!allowed.size) return forbidden();
+  const text = await readText(request, MAX_BODY);
+  if (text === undefined) return json(413, { error: "Request too large." });
+  let body: Record<string, unknown>;
+  try {
+    body = JSON.parse(text) ?? {};
+  } catch {
+    return json(400, { error: "Bad request." });
+  }
+  if (typeof body.secret !== "string" || body.secret.length < 16 || body.secret.length > 256 ||
+      !timingSafeEqual(await sha256(body.secret), cardId)) return forbidden();
+
+  const card = () => env.CARDS.get(env.CARDS.idFromName(cardId));
+  if (body.on === false) return card().register(null);
+  if (typeof body.key !== "string" || !CARD_KEY.test(body.key) || !Array.isArray(body.computers) ||
+      !body.computers.length || body.computers.length > MAX_CARD_COMPUTERS) {
+    return json(400, { error: "Bad request." });
+  }
+  const computers: CardComputer[] = [];
+  for (const computer of body.computers) {
+    const { id, name, state } = computer ?? {};
+    if (typeof id !== "string" || !allowed.has(id)) return forbidden();
+    if (typeof name !== "string" || !name.trim()) return json(400, { error: "Bad request." });
+    computers.push({ id, name: clip(name.trim(), 60), state: COMPUTER_STATES.includes(state) ? state : "unknown" });
+  }
+  // 省略令牌则保留旧值，显式传空值则清除。
+  function token(value: unknown): string | null | undefined {
+    if (value === undefined) return undefined;
+    return typeof value === "string" && LIVE_ACTIVITY_TOKEN.test(value) ? value : null;
+  }
+  return card().register({
+    computers, key: body.key, alerts: body.alerts === true,
+    pushToken: typeof body.pushToken === "string" && PUSH_TOKEN.test(body.pushToken) ? body.pushToken : undefined,
+    startToken: token(body.startToken), updateToken: token(body.updateToken),
+    startedAt: typeof body.startedAt === "number" && Number.isFinite(body.startedAt) ? body.startedAt : undefined,
+  });
+}
+
 export class Card extends DurableObject<Env> {
   private registeredAt: number[] = [];
 
-  /// POST /v1/card/<cardId> {secret, on, computers, key, alerts, pushToken?, startToken?, updateToken?, startedAt?}.
-  /// The id is the SHA-256 of the secret, so only the iPhone can register; the computers only know the id.
-  async fetch(request: Request): Promise<Response> {
-    if (request.method !== "POST") return json(405, { error: "Use POST." });
+  async register(registration: CardRegistration | null): Promise<Response> {
     const now = Date.now();
     this.registeredAt = this.registeredAt.filter((time) => now - time < 60_000);
     if (this.registeredAt.length >= MAX_REGISTRATIONS_PER_MINUTE) return json(429, { error: "Too many requests. Try again." });
     this.registeredAt.push(now);
-
-    const text = await readText(request, MAX_BODY);
-    if (text === undefined) return json(413, { error: "Request too large." });
-    let body: Record<string, unknown>;
-    try {
-      body = JSON.parse(text) ?? {};
-    } catch {
-      return json(400, { error: "Bad request." });
-    }
-    const cardId = new URL(request.url).pathname.split("/").pop() ?? "";
-    if (typeof body.secret !== "string" || body.secret.length < 16 || body.secret.length > 256 ||
-        !timingSafeEqual(await sha256(body.secret), cardId)) {
-      return json(403, { error: "Wrong card secret." });
-    }
-
     const previous = await this.ctx.storage.get<CardSettings>("settings");
-    if (body.on === false) {
+    if (!registration) {
       if (previous?.updateToken) await this.pushCard(previous.updateToken, previous, "end");
       await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.deleteAll();
       return json(200, { ok: true });
     }
-    if (typeof body.key !== "string" || !CARD_KEY.test(body.key) || !Array.isArray(body.computers)) {
-      return json(400, { error: "Bad request." });
-    }
-    const computers = body.computers.flatMap((value): CardComputer[] => {
-      const { id, name, state } = (value ?? {}) as { id?: unknown; name?: unknown; state?: unknown };
-      if (typeof id !== "string" || !MACHINE_ID.test(id) || typeof name !== "string" || !name.trim()) return [];
-      return [{ id, name: clip(name.trim(), 60), state: COMPUTER_STATES.includes(state as ComputerState) ? state as ComputerState : "unknown" }];
-    }).slice(0, MAX_CARD_COMPUTERS);
-    // Left out: keep the one registered before. Anything other than a token removes it.
-    function token(value: unknown, current: string | undefined): string | undefined {
-      if (value === undefined) return current;
-      return typeof value === "string" && LIVE_ACTIVITY_TOKEN.test(value) ? value : undefined;
-    }
+    const { computers, startToken, updateToken } = registration;
     const settings: CardSettings = {
-      computers,
-      alerts: body.alerts === true,
-      pushToken: typeof body.pushToken === "string" && PUSH_TOKEN.test(body.pushToken) ? body.pushToken : undefined,
-      key: body.key,
-      startToken: token(body.startToken, previous?.startToken),
-      updateToken: token(body.updateToken, previous?.updateToken),
+      ...registration,
+      startToken: startToken === undefined ? previous?.startToken : startToken ?? undefined,
+      updateToken: updateToken === undefined ? previous?.updateToken : updateToken ?? undefined,
       startedAt: previous?.startedAt,
     };
     if (settings.updateToken !== previous?.updateToken) {
-      // A new card: the iPhone says when it started, which can't be later than now.
-      const startedAt = typeof body.startedAt === "number" && Number.isFinite(body.startedAt) ? body.startedAt : now / 1000;
-      settings.startedAt = settings.updateToken ? Math.floor(Math.min(startedAt, now / 1000)) : undefined;
+      const startedAt = Math.min(registration.startedAt ?? now / 1000, now / 1000);
+      settings.startedAt = settings.updateToken ? Math.floor(startedAt) : undefined;
     }
     await this.ctx.storage.put("settings", settings);
     await this.ctx.storage.put("registeredAt", now);
@@ -459,6 +509,7 @@ export class Card extends DurableObject<Env> {
   /// A computer's part, from its Machine. null: it went offline; undefined: it left the card. Only computers the
   /// iPhone lists count: after the card is turned off (nothing registered) nothing is kept, and others can't push it.
   async update(machineId: string, entry: CardEntry | null | undefined): Promise<void> {
+    if (!enrollments(this.env).has(machineId)) return;
     const settings = await this.ctx.storage.get<CardSettings>("settings");
     if (!settings?.computers.some((computer) => computer.id === machineId)) return;
     const entries = await this.entries();
@@ -527,6 +578,8 @@ export class Card extends DurableObject<Env> {
     await this.ctx.storage.put("pushedAt", now);
     const news = await this.ctx.storage.get<{ machineId: string; reason: "locked" | "request" }>("news");
     await this.ctx.storage.delete("news");
+    const allowed = enrollments(this.env);
+    if (!settings.computers.some(({ id }) => allowed.has(id)) || (news && !allowed.has(news.machineId))) return;
     const name = settings.computers.find((computer) => computer.id === news?.machineId)?.name ?? "Your computer";
     // A new request alerts you, with notifications on: through the card when there is one, else as a notification.
     // Either counts toward what the iPhone may get from all computers together.
@@ -583,8 +636,10 @@ export class Card extends DurableObject<Env> {
   private async contentState(settings: CardSettings): Promise<object> {
     const entries = await this.entries();
     const now = Math.floor(Date.now() / 1000);
-    const computers = settings.computers.map(({ id, name, state }) => ({ id, name, state: entries[id] ? entryState(entries[id]) : state }));
-    const requests = settings.computers.flatMap(({ id }) => (entries[id]?.online ? entries[id].approvals : [])
+    const allowed = enrollments(this.env);
+    const computers = settings.computers.filter(({ id }) => allowed.has(id))
+      .map(({ id, name, state }) => ({ id, name, state: entries[id] ? entryState(entries[id]) : state }));
+    const requests = computers.flatMap(({ id }) => (entries[id]?.online ? entries[id].approvals : [])
       .filter((waiting) => waiting.until > now)
       .map((waiting) => ({ computer: id, id: waiting.id, title: clip(waiting.title, 120), detail: clip(waiting.detail, 80), until: waiting.until })))
       .slice(0, MAX_CARD_REQUESTS);
@@ -594,11 +649,8 @@ export class Card extends DurableObject<Env> {
   /// `alert` lights up the iPhone and shows the card (with a sound if it says so); a start always needs one.
   private async pushCard(token: string, settings: CardSettings, event: "start" | "update" | "end",
                          alert?: { title: string; body: string; sound: boolean }): Promise<{ ok: boolean; gone?: boolean }> {
-    const { APNS_KEY, APNS_KEY_ID, APNS_TEAM_ID, APNS_TOPIC } = this.env;
-    if (!APNS_KEY || !APNS_KEY_ID || !APNS_TEAM_ID || !APNS_TOPIC) {
-      console.log("Not updating a card: the APNs key isn't set up.");
-      return { ok: false };
-    }
+    const config = apnsConfig(this.env);
+    if (!config) return { ok: false };
     const now = Math.floor(Date.now() / 1000);
     const aps: Record<string, unknown> = { timestamp: now, event, "content-state": await this.contentState(settings) };
     if (event === "start") {
@@ -611,15 +663,15 @@ export class Card extends DurableObject<Env> {
     }
     if (event === "end") aps["dismissal-date"] = now;
     try {
-      return await push(token, JSON.stringify({ aps }), {
-        authorization: `bearer ${await providerToken(APNS_KEY, APNS_KEY_ID, APNS_TEAM_ID)}`,
-        "apns-topic": `${APNS_TOPIC}.push-type.liveactivity`,
+      return await push(config.host, token, JSON.stringify({ aps }), {
+        authorization: `bearer ${await providerToken(config.key, config.keyId, config.teamId)}`,
+        "apns-topic": `${config.topic}.push-type.liveactivity`,
         "apns-push-type": "liveactivity",
         "apns-priority": "10",
         "apns-expiration": String(now + 3600),
       });
-    } catch (error) {
-      console.log(`Couldn't update a card: ${error}`);
+    } catch {
+      console.log("Couldn't update a card.");
       return { ok: false };
     }
   }
@@ -679,11 +731,8 @@ function clip(text: string, limit: number): string {
 /// limit) replaces the previous one.
 async function sendNotification(env: Env, tokens: string[], machineName: string, collapseId: string,
                                 expiresIn = DEFAULT_NOTIFICATION_SECONDS): Promise<void> {
-  const { APNS_KEY, APNS_KEY_ID, APNS_TEAM_ID, APNS_TOPIC } = env;
-  if (!APNS_KEY || !APNS_KEY_ID || !APNS_TEAM_ID || !APNS_TOPIC) {
-    console.log("Not sending a notification: the APNs key isn't set up.");
-    return;
-  }
+  const config = apnsConfig(env);
+  if (!config) return;
   const name = Array.from(machineName.trim()).slice(0, 100).join("");
   const payload = JSON.stringify({
     aps: {
@@ -694,49 +743,68 @@ async function sendNotification(env: Env, tokens: string[], machineName: string,
   });
   const now = Math.floor(Date.now() / 1000);
   try {
-    const authorization = `bearer ${await providerToken(APNS_KEY, APNS_KEY_ID, APNS_TEAM_ID)}`;
-    await Promise.all(tokens.map((token) => push(token, payload, {
+    const authorization = `bearer ${await providerToken(config.key, config.keyId, config.teamId)}`;
+    await Promise.all(tokens.map((token) => push(config.host, token, payload, {
       authorization,
-      "apns-topic": APNS_TOPIC,
+      "apns-topic": config.topic,
       "apns-push-type": "alert",
       "apns-priority": "10",
       // Until the request stops waiting; a later notification would point at nothing.
       "apns-expiration": String(now + expiresIn),
       "apns-collapse-id": collapseId,
     })));
-  } catch (error) {
-    console.log(`Couldn't send a notification: ${error}`);
+  } catch {
+    console.log("Couldn't send a notification.");
   }
 }
 
-const APNS_HOSTS = ["https://api.push.apple.com", "https://api.sandbox.push.apple.com"];
+const APNS_HOSTS = {
+  sandbox: "https://api.sandbox.push.apple.com",
+  production: "https://api.push.apple.com",
+};
 
-/// Sends to production APNs, or to the sandbox for an app installed from Xcode, whose tokens only work there.
-/// Returns false if APNs refused it; `gone` says the token no longer works.
-async function push(token: string, payload: string, headers: Record<string, string>): Promise<{ ok: boolean; gone?: boolean }> {
-  for (const host of APNS_HOSTS) {
-    const response = await fetch(`${host}/3/device/${token}`, { method: "POST", headers, body: payload });
-    if (response.ok) return { ok: true };
-    const reason = await response.json<{ reason?: string }>().then((body) => body.reason, () => undefined);
-    if (reason === "BadDeviceToken" && host !== APNS_HOSTS[APNS_HOSTS.length - 1]) continue;
-    console.log(`APNs refused a push: ${response.status} ${reason ?? ""}`);
-    return { ok: false, gone: response.status === 410 || reason === "BadDeviceToken" || reason === "Unregistered" || reason === "ExpiredToken" };
+function apnsConfig(env: Env) {
+  const { APNS_ENVIRONMENT: environment, APNS_KEY: key, APNS_KEY_ID: keyId, APNS_TEAM_ID: teamId, APNS_TOPIC: topic } = env;
+  if ((environment !== "sandbox" && environment !== "production") || !key || !keyId || !teamId || !topic ||
+      !/^[A-Z0-9]{10}$/.test(keyId) || !/^[A-Z0-9]{10}$/.test(teamId) || !/^[a-zA-Z0-9.-]+$/.test(topic)) return;
+  return { environment, host: APNS_HOSTS[environment], key, keyId, teamId, topic };
+}
+
+/// 只验证本地配置和签名能力，健康检查不联系 Apple。
+async function health(env: Env): Promise<Response> {
+  const config = apnsConfig(env);
+  if (!config || !enrollments(env).size) return json(503, { ok: false });
+  try {
+    await providerToken(config.key, config.keyId, config.teamId);
+    return json(200, { ok: true, environment: config.environment });
+  } catch {
+    return json(503, { ok: false });
   }
-  return { ok: false };
+}
+
+/// 令牌只发送到指定环境。即使被拒绝，也不向另一环境重试。
+async function push(host: string, token: string, payload: string, headers: Record<string, string>): Promise<{ ok: boolean; gone?: boolean }> {
+  const response = await fetch(`${host}/3/device/${token}`, { method: "POST", headers, body: payload, redirect: "manual" });
+  if (response.ok) return { ok: true };
+  const reason = await response.json<{ reason?: string }>().then((body) => body?.reason, () => undefined);
+  console.log(`APNs refused a push: ${response.status}`);
+  return { ok: false, gone: response.status === 410 || reason === "BadDeviceToken" || reason === "Unregistered" || reason === "ExpiredToken" };
 }
 
 /// APNs takes a JWT signed with the APNs key, renewed between 20 and 60 minutes after it was made.
-let cachedProviderToken: { value: string; madeAt: number } | undefined;
+let cachedProviderToken: { value: string; madeAt: number; identity: string } | undefined;
 
 async function providerToken(pem: string, keyId: string, teamId: string): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
-  if (cachedProviderToken && now - cachedProviderToken.madeAt < 45 * 60) return cachedProviderToken.value;
+  // Worker 实例在更新绑定后可能被复用，旧签名不能证明当前密钥有效。
+  const identity = await sha256(`${teamId}:${keyId}:${pem}`);
+  if (cachedProviderToken?.identity === identity && now - cachedProviderToken.madeAt < 45 * 60) return cachedProviderToken.value;
   const der = Uint8Array.from(atob(pem.replace(/-----[^-]+-----|\s/g, "")), (c) => c.charCodeAt(0));
   const key = await crypto.subtle.importKey("pkcs8", der, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
   const encode = (value: object) => base64URL(new TextEncoder().encode(JSON.stringify(value)));
   const unsigned = `${encode({ alg: "ES256", kid: keyId })}.${encode({ iss: teamId, iat: now })}`;
   const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, new TextEncoder().encode(unsigned));
-  cachedProviderToken = { value: `${unsigned}.${base64URL(new Uint8Array(signature))}`, madeAt: now };
+  cachedProviderToken = { value: `${unsigned}.${base64URL(new Uint8Array(signature))}`, madeAt: now, identity };
   return cachedProviderToken.value;
 }
 
