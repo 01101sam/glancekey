@@ -169,7 +169,7 @@ final class PhoneModel: ObservableObject {
 
     // MARK: - Asking the computers (no Face ID)
 
-    func checkApprovals(onMachineWithId id: String, showInApp: Bool) async throws -> Bool {
+    func checkApprovals(onMachineWithId id: String, showInApp: Bool) async throws -> [WaitingApproval] {
         guard let machine = machines.first(where: { $0.machineId == id }) else { throw ComputerNotPaired() }
         let hello = try await machine.client.hello(deviceId: machine.deviceId)
         try Task.checkCancellation()
@@ -178,16 +178,102 @@ final class PhoneModel: ObservableObject {
         }
 
         let status = MachineStatus(hello)
-        let first = status.waitingApprovals(on: machine).first
+        let pending = status.waitingApprovals(on: machine)
         if showInApp {
             statuses[id] = status
-            scrollTarget = first?.id ?? id
+            scrollTarget = pending.first?.id ?? id
         }
-        return first != nil
+        return pending
+    }
+
+    enum ApprovalDecision: String {
+        case approve = "Approve"
+        case deny = "Deny"
+    }
+
+    private struct ApprovalKey: Hashable {
+        let machineId, deviceId, id, nonce: String
+
+        init(_ request: WaitingApproval) {
+            machineId = request.machine.machineId
+            deviceId = request.machine.deviceId
+            id = request.id
+            nonce = request.approval.nonce
+        }
+    }
+
+    private struct ApprovalError: LocalizedError {
+        let errorDescription: String?
+    }
+
+    private enum ApprovalEvent {
+        case ready
+        case cancelled(ApprovalKey)
+        case finished(ApprovalKey, ApprovalDecision, OperationResult)
+        case available(Set<ApprovalKey>, since: Date)
+    }
+
+    private var approvalShortcuts: [String: AsyncThrowingStream<ApprovalEvent, Error>.Continuation] = [:]
+    private var sentAnswers: Set<ApprovalKey> = []
+
+    func approveAction(onMachineWithId id: String) async throws -> ApprovalDecision {
+        guard approvalShortcuts[id] == nil else {
+            throw ApprovalError(errorDescription: "Already waiting for a decision on this computer.")
+        }
+        // 查询期间也可能收到界面操作的回执。先登记，再按查询结果筛选已缓冲的事件。
+        let (events, output) = AsyncThrowingStream<ApprovalEvent, Error>.makeStream()
+        approvalShortcuts[id] = output
+        defer {
+            approvalShortcuts[id] = nil
+            output.finish()
+        }
+
+        let snapshot = try await checkApprovals(onMachineWithId: id, showInApp: true)
+        guard let first = snapshot.first else { throw ApprovalError(errorDescription: "No requests are waiting.") }
+        let checkedAt = Date()
+        var pending = Set(snapshot.map(ApprovalKey.init))
+        let expiry = Task {
+            for deadline in Set(snapshot.map(\.expiresAt)).sorted() {
+                try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+                let active = snapshot.filter { $0.expiresAt > Date() }
+                output.yield(.available(sentAnswers.union(active.map(ApprovalKey.init)), since: Date()))
+            }
+        }
+        var automatic: Task<Void, Never>?
+        defer {
+            expiry.cancel()
+            automatic?.cancel()
+        }
+
+        var autoApprove = snapshot.count == 1
+        output.yield(.ready)
+        for try await event in events {
+            try Task.checkCancellation()
+            switch event {
+            case .ready:
+                guard autoApprove else { continue }
+                automatic = Task {
+                    guard !Task.isCancelled else { return }
+                    await approve(first)
+                }
+            case .cancelled(let key):
+                if pending.contains(key) { autoApprove = false }
+            case .finished(let key, let decision, let result):
+                guard pending.contains(key) else { continue }
+                guard result.success else { throw ApprovalError(errorDescription: result.message) }
+                return decision
+            case .available(let active, let since):
+                guard since >= checkedAt else { continue }
+                pending.formIntersection(active)
+                if pending.isEmpty { throw ApprovalError(errorDescription: "The requests are no longer waiting.") }
+            }
+        }
+        throw CancellationError()
     }
 
     /// Asks every paired computer whether it's locked and what it's waiting for, all at once.
     func refresh() async {
+        let started = Date()
         // Sending "" when notifications or the card are off makes the computers forget them.
         let token = notificationsEnabled ? pushToken : ""
         let results = await withTaskGroup(of: (PairedMachine, Result<HelloResponse, Error>).self) { group in
@@ -208,7 +294,13 @@ final class PhoneModel: ObservableObject {
         for (machine, result) in results {
             switch result {
             case .success(let hello):
-                statuses[machine.machineId] = MachineStatus(hello)
+                let status = MachineStatus(hello)
+                statuses[machine.machineId] = status
+                if let output = approvalShortcuts[machine.machineId] {
+                    // 电脑可能先移除请求，稍后才返回命令的回执。
+                    let active = status.waitingApprovals(on: machine).map(ApprovalKey.init)
+                    output.yield(.available(sentAnswers.union(active), since: started))
+                }
                 if hello.machineName != machine.machineName {
                     update(machine.machineId) { $0.machineName = hello.machineName }
                 }
@@ -241,7 +333,7 @@ final class PhoneModel: ObservableObject {
     }
 
     /// Siri, Shortcuts and the Action button unlock the one locked computer (`perform(_:onMachineWithId:)`).
-    /// Requests waiting for you only show up: approving one always takes a tap on Approve, so you see what it is.
+    /// 智能解锁只展示待审批请求。Approve Action 可对唯一请求直接发起生物识别验证。
     @discardableResult
     func smartOpen() async -> OperationResult? {
         if let smartTask { return await smartTask.value }
@@ -509,6 +601,7 @@ final class PhoneModel: ObservableObject {
         if case .working = approvalState(for: waiting) { return OperationResult(success: false, message: "Already approving") }
         if let blocked = freeLimitsBlock([waiting.machine]) {
             approvalStates[waiting.id] = .finished(blocked)
+            approvalShortcuts[waiting.machine.id]?.yield(.finished(ApprovalKey(waiting), .approve, blocked))
             return blocked
         }
         approvalStates[waiting.id] = .working("Approving…")
@@ -516,25 +609,37 @@ final class PhoneModel: ObservableObject {
         let context = Biometry.context()
         let title = approval.title.count > 60 ? String(approval.title.prefix(59)) + "…" : approval.title
         let result: OperationResult
-        var sent = false
+        var decision: ApprovalDecision? = .approve
         do {
-            try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: "Approve “\(title)” on \(machine.machineName)")
+            _ = try await withTaskCancellationHandler {
+                try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: "Approve “\(title)” on \(machine.machineName)")
+            } onCancel: {
+                context.invalidate()
+            }
+            try Task.checkCancellation()
             let message = ApprovalMessage.bytes(machineId: machine.machineId, deviceId: machine.deviceId, approval: approval)
             let signature = try DeviceKey.sign(message, tag: machine.deviceId, context: context)
-            sent = true
+            sentAnswers.insert(ApprovalKey(waiting))
             let response = try await machine.client.approve(approval, signature: signature, deviceId: machine.deviceId)
             result = OperationResult(success: response.ok, message: response.ok ? "Approved on \(machine.machineName)" : response.message)
+        } catch is CancellationError where Task.isCancelled {
+            decision = nil
+            result = OperationResult(success: false, message: "Cancelled")
         } catch {
+            if let error = error as? LAError, [.userCancel, .appCancel, .systemCancel, .userFallback].contains(error.code) {
+                decision = nil
+            }
             result = OperationResult(success: false, message: Self.describe(error))
         }
         if result.success { countUse(of: [machine]) }
-        finish(waiting, with: result, answered: sent)
+        finish(waiting, with: result, decision: decision)
         return result
     }
 
     /// Makes the computer stop waiting and ask for its password. No Face ID needed.
     func deny(_ waiting: WaitingApproval) async {
         approvalStates[waiting.id] = .working("Denying…")
+        sentAnswers.insert(ApprovalKey(waiting))
         let result: OperationResult
         do {
             let response = try await waiting.machine.client.deny(waiting.approval, deviceId: waiting.machine.deviceId)
@@ -542,13 +647,17 @@ final class PhoneModel: ObservableObject {
         } catch {
             result = OperationResult(success: false, message: Self.describe(error))
         }
-        finish(waiting, with: result, answered: true)
+        finish(waiting, with: result, decision: .deny)
     }
 
-    /// `answered`: the answer went to the computer. If Face ID stopped it before that, the request is still waiting.
-    private func finish(_ waiting: WaitingApproval, with result: OperationResult, answered: Bool) {
+    /// 取消生物识别后，仍可在界面上重试或拒绝。只有命令已发送时才移除请求。
+    private func finish(_ waiting: WaitingApproval, with result: OperationResult, decision: ApprovalDecision?) {
+        let key = ApprovalKey(waiting)
+        let output = approvalShortcuts[key.machineId]
+        if let decision { output?.yield(.finished(key, decision, result)) }
+        else { output?.yield(.cancelled(key)) }
         approvalStates[waiting.id] = .finished(result)
-        if answered {
+        if sentAnswers.remove(key) != nil {
             statuses[waiting.machine.machineId]?.approvals.removeAll { $0.id == waiting.id }
             states[waiting.machine.machineId] = .finished(result)
             Task { await LiveCardController.shared.remove(request: waiting.id) }
@@ -663,6 +772,7 @@ final class PhoneModel: ObservableObject {
                 let response = try await RelayClient(invite: invite).pair(invite: invite, deviceId: deviceId, deviceName: UIDevice.current.name,
                                                                           publicKey: publicKey, passwordKey: passwordKey)
                 if let previous = machines.first(where: { $0.machineId == response.machineId }) {
+                    approvalShortcuts[previous.id]?.finish(throwing: ComputerNotPaired())
                     DeviceKey.delete(tag: previous.deviceId)
                 }
                 machines.removeAll { $0.machineId == response.machineId }
@@ -682,6 +792,7 @@ final class PhoneModel: ObservableObject {
     }
 
     func remove(_ machine: PairedMachine) {
+        approvalShortcuts[machine.id]?.finish(throwing: ComputerNotPaired())
         DeviceKey.delete(tag: machine.deviceId)
         machines.removeAll { $0.machineId == machine.machineId }
         states[machine.machineId] = nil

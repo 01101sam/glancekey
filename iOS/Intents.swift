@@ -80,13 +80,13 @@ struct IsApprovalRequiredIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> {
         let pending = try await PhoneModel.shared.checkApprovals(onMachineWithId: computer.id, showInApp: false)
-        return .result(value: pending)
+        return .result(value: !pending.isEmpty)
     }
 }
 
 struct ApproveActionIntent: AppIntent {
     static let title: LocalizedStringResource = "Approve Action"
-    static let description = IntentDescription("Opens pending requests for a paired computer. Review a request and tap Approve to confirm with Face ID or Touch ID.")
+    static let description = IntentDescription("If one request is waiting, confirm it with Face ID or Touch ID. If several are waiting, choose one in the app. Returns Approve or Deny once the computer confirms your choice.")
     static let openAppWhenRun = true
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
 
@@ -94,14 +94,13 @@ struct ApproveActionIntent: AppIntent {
     var computer: ComputerEntity
 
     static var parameterSummary: some ParameterSummary {
-        Summary("Review requests on \(\.$computer)")
+        Summary("Approve a request on \(\.$computer)")
     }
 
     @MainActor
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        let pending = try await PhoneModel.shared.checkApprovals(onMachineWithId: computer.id, showInApp: true)
-        if pending { return .result(dialog: "Review the requests from \(computer.name) in the app.") }
-        return .result(dialog: "No requests are waiting on \(computer.name).")
+    func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        let decision = try await PhoneModel.shared.approveAction(onMachineWithId: computer.id)
+        return .result(value: decision.rawValue)
     }
 }
 
@@ -113,7 +112,7 @@ struct PhoneShortcuts: AppShortcutsProvider {
                     shortTitle: "Lock Computer", systemImageName: "lock")
         AppShortcut(intent: IsApprovalRequiredIntent(), phrases: ["Check for pending requests with \(.applicationName)"],
                     shortTitle: "Is Approval Required", systemImageName: "questionmark.circle")
-        AppShortcut(intent: ApproveActionIntent(), phrases: ["Review pending requests with \(.applicationName)"],
+        AppShortcut(intent: ApproveActionIntent(), phrases: ["Approve a pending request with \(.applicationName)"],
                     shortTitle: "Approve Action", systemImageName: "checkmark.circle")
     }
 }

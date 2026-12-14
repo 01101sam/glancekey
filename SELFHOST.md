@@ -39,9 +39,12 @@ iOS 27 的[通知自动化](https://support.apple.com/zh-cn/149045)可以按 App
 1. 在“快捷指令”中新建快捷指令，取名为“Mac 请求审批”。添加 GlanceKey 的 **Is Approval Required**，在 **Computer** 中选择已配对的 Mac。
 2. 添加“如果”，条件为上一步的结果为真。在分支中添加 **Approve Action**，选同一台 Mac。
 3. 为这条快捷指令添加“收到通知”自动化，来源选 GlanceKey。可按通知文字筛选，例如 `Studio is waiting for you`。把 `Studio` 换成你的 Mac 名称。若系统提供“立即运行”，选中它。
-4. 收到通知后，按 iOS 提示解锁 iPhone。核对 App 中的电脑名和请求内容，点 **Approve**，再用 Face ID 或 Touch ID 确认。
+4. 收到通知后，按 iOS 提示解锁 iPhone。所选 Mac 只有一条有效请求时，**Approve Action** 会直接发起 Face ID 或 Touch ID 验证。若有多条，请核对内容，点对应的 **Approve**。取消验证不会批准请求。
+5. 若要在审批后重新锁定 iPhone，请在运行 **Approve Action** 前保存原来的锁定状态。把锁屏动作放在审批动作之后，用保存的状态判断是否需要锁屏。
 
-查询只返回是否有待审批请求。电脑离线时，快捷指令会报错。打开 App 时会重新查询，请求已过期就不会批准。iOS 决定锁屏时能否前台打开 App，快捷指令无法替你解锁 iPhone。
+**Approve Action** 会重新查询所选 Mac，等它确认本次列表中的一条请求后，再返回文本 `Approve` 或 `Deny`。取消 Face ID 后可以在 App 里重试或点 **Deny**。没有有效请求、电脑离线或操作失败时，快捷指令会报错。
+
+iOS 决定锁屏时能否打开 App，也可能中止等待时间过长的快捷指令。
 
 ## 中继与推送
 

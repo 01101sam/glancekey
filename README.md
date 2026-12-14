@@ -10,7 +10,7 @@ iPhone ──HTTPS──▶ relay (relay.glancekey.com, Cloudflare) ◀──Web
 
 - **iPhone app** (`iOS/`): tap **Unlock** in the app or on the Lock Screen card, or use Siri, Shortcuts or the Action button. Look at the phone and the computer unlocks.
   - Opening the app asks every paired computer whether it's locked or waiting for an approval (no Face ID) and lists them, with **Unlock all** for one Face ID when several are locked. Siri, Shortcuts and the Action button unlock the one locked computer straight away. While the app is open it keeps checking, so new requests show up within seconds.
-  - It also approves `sudo` (and polkit dialogs on Linux) on your computers, and the Mac's password dialogs; see [Approve sudo with your iPhone](#approve-sudo-with-your-iphone) and [Mac password dialogs](#mac-password-dialogs). Approving always takes a tap on **Approve**, then Face ID.
+  - It also approves `sudo` (and polkit dialogs on Linux) on your computers, and the Mac's password dialogs; see [Approve sudo with your iPhone](#approve-sudo-with-your-iphone) and [Mac password dialogs](#mac-password-dialogs). 通常需要点 **Approve** 再验证身份。使用快捷指令 **Approve Action** 时，若所选电脑只有一条有效请求，App 会直接发起 Face ID 或 Touch ID 验证。
   - Free for 2 computers and 15 unlocks and approvals a day; the subscription GlanceKey Unlimited removes both limits. See [Free version and subscription](#free-version-and-subscription).
 - **Mac app** (`Mac/`): menu bar app. Types your login password into the lock screen, or into a password dialog, when a paired iPhone asks.
 - **Linux agent** (`linux/`): a single static binary run as a systemd user service.
