@@ -1,5 +1,6 @@
 import AppIntents
 import AppCore
+import UIKit
 
 // 仅查询审批状态时无需打开应用。
 
@@ -84,11 +85,14 @@ struct IsApprovalRequiredIntent: AppIntent {
     }
 }
 
-struct ApproveActionIntent: AppIntent {
+struct ApproveActionIntent: ForegroundContinuableIntent {
     static let title: LocalizedStringResource = "Approve Action"
     static let description = IntentDescription("If one request is waiting, confirm it with Face ID or Touch ID. If several are waiting, choose one in the app. Returns Approve or Deny once the computer confirms your choice.")
-    static let openAppWhenRun = true
-    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
+    static let openAppWhenRun = false
+    static let authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
+
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "Computer")
     var computer: ComputerEntity
@@ -99,9 +103,24 @@ struct ApproveActionIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<String> {
-        let decision = try await PhoneModel.shared.approveAction(onMachineWithId: computer.id)
+        AlertTiming.mark("shortcut")
+        let decision = try await PhoneModel.shared.approveAction(onMachineWithId: computer.id) {
+            if #available(iOS 26.0, *) {
+                if systemContext.currentMode == .foreground { return }
+                guard systemContext.currentMode.canContinueInForeground else {
+                    throw ForegroundRequired()
+                }
+                try await continueInForeground(alwaysConfirm: false)
+            } else {
+                try await requestToContinueInForeground()
+            }
+        }
         return .result(value: decision.rawValue)
     }
+}
+
+struct ForegroundRequired: LocalizedError {
+    var errorDescription: String? { "Unlock your iPhone and tap the approval notification to continue." }
 }
 
 struct PhoneShortcuts: AppShortcutsProvider {

@@ -170,6 +170,8 @@ type Card struct {
 	Approvals []CardWaiting `json:"approvals"`
 	// Cards are the cards of the paired iPhones that have one (validCardID).
 	Cards []string `json:"cards"`
+	// 仅本次更新已通过蓝牙提醒的卡片。
+	QuietCards []string `json:"quietCards,omitempty"`
 	// Locked is nil if the agent couldn't tell.
 	Locked *bool `json:"locked,omitempty"`
 }

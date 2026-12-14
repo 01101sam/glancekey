@@ -376,6 +376,8 @@ public struct RelayCard: Codable, Equatable, Sendable {
     public struct Card: Codable, Equatable, Sendable {
         /// The cards of the paired iPhones that have one (`CardId`).
         public var cards: [String]
+        /// 已通过蓝牙确认提醒的卡片仍同步内容。
+        public var quietCards: [String]?
         /// nil if the computer couldn't tell.
         public var locked: Bool?
         public var approvals: [Waiting]
@@ -391,6 +393,7 @@ public struct RelayCard: Codable, Equatable, Sendable {
     public func isSame(as other: RelayCard) -> Bool {
         func stable(_ card: Card) -> Card {
             var card = card
+            card.quietCards = nil
             card.approvals = card.approvals.map { var waiting = $0; waiting.expiresIn = 0; return waiting }
             return card
         }

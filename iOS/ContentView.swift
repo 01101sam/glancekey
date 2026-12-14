@@ -478,7 +478,7 @@ private struct NotificationsSection: View {
                 Link("Open Settings", destination: URL(string: UIApplication.openSettingsURLString)!)
             }
         } footer: {
-            Text("When a computer waits for your approval, for example for sudo. The Lock Screen card lights up with it; without the card, a notification names the computer.")
+            Text("Get an alert when a computer needs approval. Nearby Macs try Bluetooth first, then use push notifications or the Lock Screen card. Pair again to enable Bluetooth for older pairings.")
         }
     }
 }

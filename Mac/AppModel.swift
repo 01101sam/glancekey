@@ -3,6 +3,7 @@ import AppCore
 import IOKit.ps
 import IOKit.pwr_mgt
 import Network
+import OSLog
 import Security
 import ServiceManagement
 import SystemConfiguration
@@ -95,6 +96,10 @@ final class AppModel: ObservableObject {
     private var askedDialog: AXUIElement?
     private var timer: Timer?
     private var dialogTimer: Timer?
+    private var cardTimer: Timer?
+    private var dialogObservers: [pid_t: AXObserver] = [:]
+    private var dialogProbe: Task<Void, Never>?
+    private let timing = Logger(subsystem: Brand.bundleID, category: "ApprovalTiming")
     private var sleepAssertion: IOPMAssertionID?
     /// The version of the checker sudo runs, read again whenever the installed file changes (also from Terminal).
     private var installedCheckerVersion = AppModel.readInstalledCheckerVersion()
@@ -102,6 +107,8 @@ final class AppModel: ObservableObject {
     private var isBusy = false
     /// What the relay last got for the lock screen cards; nil sends it again.
     private var sentCard: RelayCard?
+    private let nearby = NearbyPeripheral()
+    private var deliveries: [String: NearbyDelivery] = [:]
 
     private init() {
         let defaults = UserDefaults.standard
@@ -121,6 +128,7 @@ final class AppModel: ObservableObject {
 
     func start() {
         guard controlSocket == nil else { return }
+        configureNearby()
         connectToRelay()
 
         let controlSocket = ControlSocket { [weak self] connection in await self?.serveControl(connection) }
@@ -147,10 +155,17 @@ final class AppModel: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshStatus() }
         }
-        dialogTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.checkPasswordDialog()
-                self?.updateCard()
+        let scanner = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.scanForNewDialog() }
+        }
+        RunLoop.main.add(scanner, forMode: .common)
+        dialogTimer = scanner
+        // 把已发现弹窗的辅助功能查询和卡片同步保持在原来的频率。
+        cardTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.askedDialog != nil || self.dialogRequest != nil { self.checkPasswordDialog() }
+                self.updateCard()
             }
         }
     }
@@ -205,6 +220,7 @@ final class AppModel: ObservableObject {
     func refreshStatus() {
         let eventAccess = ScreenController.hasEventAccess
         if eventAccess != hasEventAccess { hasEventAccess = eventAccess }
+        refreshDialogObservers()
         let loginItem = SMAppService.mainApp.status == .enabled
         if loginItem != launchAtLogin { launchAtLogin = loginItem }
         if let expires = pairingExpiresAt, expires < Date() { cancelPairing() }
@@ -610,6 +626,8 @@ final class AppModel: ObservableObject {
     func remove(_ device: PairedDevice) {
         updateTrustedDevices { $0.removeAll { $0.id == device.id } }
         devices.removeAll { $0.id == device.id }
+        NearbyKey.remove(deviceId: device.id)
+        configureNearby()
         saveDevices()
         note("Removed \(device.name)")
     }
@@ -648,6 +666,8 @@ final class AppModel: ObservableObject {
         devices.removeAll { $0.id == device.id }
         devices.append(device)
         saveDevices()
+        if let invite { NearbyKey.save(invite: invite, deviceId: device.id) }
+        configureNearby()
         invite = nil
         pairingExpiresAt = nil
         note("Paired \(device.name)")
@@ -814,7 +834,7 @@ final class AppModel: ObservableObject {
         approvals[approval.id] = pending
         connection.send(CheckerMessage(waiting: true, expiresIn: approval.expiresIn))
         note("Waiting for your iPhone: \(approval.title)")
-        notifyPhones()
+        notifyPhones(approval.id)
 
         // The checker only writes again after the iPhone answered, so anything earlier means it hung up.
         let reader = Task {
@@ -897,6 +917,57 @@ final class AppModel: ObservableObject {
         var answered = false
     }
 
+    // 窗口事件只提示立即扫描。仍由原有发现流程核对可见窗口、签名和内容。
+    private func refreshDialogObservers() {
+        let enabled = hasEventAccess && fillsPasswordDialogs && hasPassword && !devices.isEmpty
+        let agents = ["com.apple.LocalAuthentication.UIAgent", "com.apple.SecurityAgent"]
+        let pids = Set(enabled ? agents.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }
+            .map { $0.processIdentifier } : [])
+        for (pid, observer) in dialogObservers where !pids.contains(pid) {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+            dialogObservers[pid] = nil
+        }
+        for pid in pids where dialogObservers[pid] == nil {
+            var observer: AXObserver?
+            let result = AXObserverCreate(pid, { _, _, _, _ in
+                Task { @MainActor in AppModel.shared.dialogWindowChanged() }
+            }, &observer)
+            guard result == .success, let observer else { continue }
+            let app = AXUIElementCreateApplication(pid)
+            let events = [kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification]
+            let registered = events.filter { AXObserverAddNotification(observer, app, $0 as CFString, nil) == .success }
+            guard !registered.isEmpty else { continue }
+            dialogObservers[pid] = observer
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+            timing.notice("Authorization window observer ready")
+        }
+    }
+
+    private var canScanForDialog: Bool {
+        fillsPasswordDialogs && hasPassword && hasEventAccess && !devices.isEmpty &&
+            askedDialog == nil && dialogRequest == nil && relayState == .connected
+    }
+
+    private func scanForNewDialog() {
+        guard canScanForDialog else { return }
+        checkPasswordDialog()
+    }
+
+    private func dialogWindowChanged() {
+        guard canScanForDialog, dialogProbe == nil else { return }
+        timing.info("Authorization window event")
+        dialogProbe = Task {
+            defer { dialogProbe = nil }
+            // 系统可能先发事件，再把窗口和控件加入可见列表。合并同一轮的多次事件。
+            scanForNewDialog()
+            for delay in [16, 32, 64] {
+                guard canScanForDialog else { return }
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                scanForNewDialog()
+            }
+        }
+    }
+
     private func checkPasswordDialog() {
         let found = fillsPasswordDialogs && hasPassword && hasEventAccess && !devices.isEmpty ? PasswordDialog.find() : nil
         if let request = dialogRequest, !request.answered,
@@ -918,8 +989,9 @@ final class AppModel: ObservableObject {
         let approval = Approval(id: randomToken(byteCount: 16), title: found.title, detail: found.detail, nonce: randomToken(),
                                 expiresIn: approvalWait)
         dialogRequest = DialogRequest(dialog: found, approval: approval, deadline: Date().addingTimeInterval(TimeInterval(approvalWait)))
+        timing.notice("Dialog detected by \(self.dialogProbe == nil ? "timer" : "window event", privacy: .public)")
         note("Waiting for your iPhone: \(found.title)")
-        notifyPhones()
+        notifyPhones(approval.id)
     }
 
     private func answerPasswordDialog(_ request: CommandRequest, by device: PairedDevice) async throws -> (status: Int, body: Data) {
@@ -955,16 +1027,56 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Asks the relay to notify the paired iPhones that something is waiting; tapping the notification opens the app.
-    /// An iPhone with a lock screen card is left out: its card does the notifying (`updateCard`).
-    private func notifyPhones() {
-        var tokens: [String] = []
-        for device in devices where !CardId.isValid(device.cardId ?? "") {
-            guard let token = device.pushToken, PushToken.isValid(token), !tokens.contains(token) else { continue }
-            tokens.append(token)
+    private func configureNearby() {
+        var keys: [String: NearbyKey] = [:]
+        for device in devices { keys[device.id] = NearbyKey.load(deviceId: device.id) }
+        nearby.configure(keys: keys)
+    }
+
+    private func notifyPhones(_ request: String) {
+        var pending = Set<String>()
+        var remote = Set<String>()
+        for device in devices {
+            let id = device.id
+            let started = ContinuousClock.now
+            if nearby.send(to: id, acknowledged: { [weak self] in
+                guard let self, self.deliveries[request]?.pending.contains(id) == true else { return }
+                let elapsed = started.duration(to: .now).components
+                let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
+                self.note("BLE notification scheduled · \(ms) ms round trip")
+                self.deliveries[request]?.acknowledge(id)
+                self.updateCard()
+            }) {
+                pending.insert(id)
+            } else {
+                remote.insert(id)
+            }
+        }
+        deliveries[request] = NearbyDelivery(pending: pending)
+        notifyRemotely(remote, request: request)
+        updateCard()
+        guard !pending.isEmpty else { return }
+        Task {
+            try? await Task.sleep(for: .milliseconds(800))
+            guard let missed = deliveries[request]?.expire() else { return }
+            notifyRemotely(missed, request: request)
+            updateCard()
+        }
+    }
+
+    private func notifyRemotely(_ ids: Set<String>, request: String) {
+        guard !ids.isEmpty, let approval = waitingApprovals.first(where: { $0.id == request }) else { return }
+        guard let delivery = deliveries[request] else { return }
+        let addresses = Dictionary(grouping: devices, by: { $0.pushToken ?? "" })
+        let tokens = addresses.compactMap { token, records -> String? in
+            let group = Set(records.map(\.id))
+            guard PushToken.isValid(token), !ids.isDisjoint(with: group), delivery.needsPush(for: group),
+                  !records.contains(where: { CardId.isValid($0.cardId ?? "") }) else { return nil }
+            return token
         }
         guard !tokens.isEmpty else { return }
-        let notification = RelayNotification(machineName: machineName, pushTokens: tokens, expiresIn: approvalWait)
+        note("Sending approval notification via APNs")
+        let notification = RelayNotification(machineName: machineName, pushTokens: tokens, expiresIn: approval.expiresIn)
         Task {
             if await connection?.send(notification) != true {
                 note("Couldn't send the notification to your iPhone", isError: true)
@@ -975,6 +1087,9 @@ final class AppModel: ObservableObject {
     /// Tells the relay what the iPhones' lock screen cards should show for this Mac, when that changed. Runs every
     /// second, which also catches the screen locking or unlocking.
     private func updateCard() {
+        let waiting = waitingApprovals
+        let active = Set(waiting.map(\.id))
+        deliveries = deliveries.filter { active.contains($0.key) }
         var cards: [String] = []
         for card in devices.compactMap(\.cardId) where CardId.isValid(card) && !cards.contains(card) {
             cards.append(card)
@@ -983,9 +1098,21 @@ final class AppModel: ObservableObject {
             if cards.isEmpty { sentCard = nil }
             return
         }
-        let card = RelayCard(cards: cards.sorted(), locked: ScreenController.isLocked,
-                             approvals: waitingApprovals.sorted { $0.id < $1.id }.map(RelayCard.Waiting.init))
+        let previous = Set(sentCard?.card.approvals.map(\.id) ?? [])
+        let added = active.subtracting(previous)
+        let recipients = devices.filter { cards.contains($0.cardId ?? "") }
+        // 每次快照可合并多条请求，只有全部新请求都已本地提醒才静默。
+        var quiet = Set<String>()
+        for device in recipients where !added.isEmpty {
+            if added.contains(where: { deliveries[$0]?.pending.contains(device.id) == true }) { return }
+            if added.allSatisfy({ deliveries[$0]?.delivered.contains(device.id) == true }), let id = device.cardId {
+                quiet.insert(id)
+            }
+        }
+        var card = RelayCard(cards: cards.sorted(), locked: ScreenController.isLocked,
+                             approvals: waiting.sorted { $0.id < $1.id }.map(RelayCard.Waiting.init))
         if let sentCard, sentCard.isSame(as: card) { return }
+        if !quiet.isEmpty { card.card.quietCards = quiet.sorted() }
         sentCard = card
         Task {
             if await connection?.send(card) != true, sentCard == card { sentCard = nil }

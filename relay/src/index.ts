@@ -292,18 +292,18 @@ export class Machine extends DurableObject<Env> {
     const previous = await this.ctx.storage.get<string[]>("cards") ?? [];
     await this.ctx.storage.put("cards", update.cards);
     await Promise.all([
-      this.sendToCards(update.cards, update.entry),
+      this.sendToCards(update.cards, update.entry, update.quietCards),
       this.sendToCards(previous.filter((card) => !update.cards.includes(card)), undefined),
     ]);
   }
 
   /// `entry` null: the computer is offline; undefined: it left the card.
-  private async sendToCards(cards: string[], entry: CardEntry | null | undefined): Promise<void> {
+  private async sendToCards(cards: string[], entry: CardEntry | null | undefined, quietCards: string[] = []): Promise<void> {
     const machineId = await this.ctx.storage.get<string>("machineId");
     if (!machineId || cards.length === 0 || !enrollments(this.env).has(machineId)) return;
     await Promise.all(cards.map(async (card) => {
       try {
-        await this.env.CARDS.get(this.env.CARDS.idFromName(card)).update(machineId, entry);
+        await this.env.CARDS.get(this.env.CARDS.idFromName(card)).update(machineId, entry, quietCards.includes(card));
       } catch {
         console.log("Couldn't update a card.");
       }
@@ -508,7 +508,7 @@ export class Card extends DurableObject<Env> {
 
   /// A computer's part, from its Machine. null: it went offline; undefined: it left the card. Only computers the
   /// iPhone lists count: after the card is turned off (nothing registered) nothing is kept, and others can't push it.
-  async update(machineId: string, entry: CardEntry | null | undefined): Promise<void> {
+  async update(machineId: string, entry: CardEntry | null | undefined, quiet = false): Promise<void> {
     if (!enrollments(this.env).has(machineId)) return;
     const settings = await this.ctx.storage.get<CardSettings>("settings");
     if (!settings?.computers.some((computer) => computer.id === machineId)) return;
@@ -529,7 +529,8 @@ export class Card extends DurableObject<Env> {
     // Worth lighting up the iPhone for (and starting a new card): a computer that's now locked, or a new request.
     const newlyLocked = entry?.locked === true && (!before || !before.online || before.locked !== true);
     const newRequest = entry?.approvals.some((waiting) => !before?.approvals.some((old) => old.id === waiting.id)) ?? false;
-    if (newlyLocked || newRequest) {
+    // 已在本地提醒的请求只同步内容。启动新卡片也会弹出提醒。
+    if (newRequest ? !quiet : newlyLocked) {
       await this.ctx.storage.put("news", newRequest ? { machineId, reason: "request" } : { machineId, reason: "locked" });
     }
     await this.schedulePush();
@@ -695,8 +696,12 @@ function sameEntry(a: StoredEntry | undefined, b: StoredEntry | undefined): bool
 }
 
 /// Checks a computer's {"card": …} message.
-function cardUpdate(request: unknown): { cards: string[]; entry: CardEntry } | undefined {
-  const { cards, locked, approvals } = (request ?? {}) as { cards?: unknown; locked?: unknown; approvals?: unknown };
+function cardUpdate(request: unknown): { cards: string[]; quietCards: string[]; entry: CardEntry } | undefined {
+  if (!request || typeof request !== "object" || !("cards" in request)) return undefined;
+  const { cards } = request;
+  const locked = "locked" in request ? request.locked : undefined;
+  const approvals = "approvals" in request ? request.approvals : undefined;
+  const quiet = "quietCards" in request ? request.quietCards : undefined;
   if (!Array.isArray(cards)) return undefined;
   const ids = [...new Set(cards.filter((card): card is string => typeof card === "string" && CARD_ID.test(card)))].slice(0, MAX_PUSH_TOKENS);
   const now = Math.floor(Date.now() / 1000);
@@ -706,7 +711,8 @@ function cardUpdate(request: unknown): { cards: string[]; entry: CardEntry } | u
         typeof expiresIn !== "number" || !Number.isFinite(expiresIn)) return [];
     return [{ id, title: clip(title, 300), detail: clip(detail, 300), until: now + Math.min(Math.max(Math.round(expiresIn), 0), MAX_APPROVAL_WAIT_SECONDS) }];
   }).slice(0, 5);
-  return { cards: ids, entry: { locked: typeof locked === "boolean" ? locked : null, approvals: waiting } };
+  const quietCards = Array.isArray(quiet) ? ids.filter((id) => quiet.includes(id)) : [];
+  return { cards: ids, quietCards, entry: { locked: typeof locked === "boolean" ? locked : null, approvals: waiting } };
 }
 
 /// How long Apple may keep trying to deliver a notification: as long as the request waits, within limits.

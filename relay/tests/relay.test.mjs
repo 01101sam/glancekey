@@ -588,6 +588,39 @@ test("a new request lights up the iPhone through its card, or as a notification 
   }
 });
 
+test("quietCards syncs local approvals without alerting or starting a card, only for this delivery", { timeout: 10000 }, async () => {
+  const machineId = newMachine();
+  const local = newCard(), remote = newCard(), idle = newCard(), bare = newCard();
+  const updateToken = liveToken(), startToken = liveToken();
+  const settings = { computers: [{ id: machineId, name: "Mac", state: "unknown" }], alerts: true };
+  await register(local, { ...settings, updateToken, startedAt: Date.now() / 1000, pushToken: "c1".repeat(32) });
+  await register(remote, { ...settings, pushToken: "c2".repeat(32) });
+  await register(idle, { ...settings, startToken, pushToken: "c3".repeat(32) });
+  await register(bare, { ...settings, pushToken: "c4".repeat(32) });
+  const socket = await connect(machineId);
+  const cards = [local.id, remote.id, idle.id, bare.id];
+  const request = { id: "a1", title: "sudo true", detail: "", expiresIn: 60 };
+  try {
+    socket.send(JSON.stringify({ card: { cards, quietCards: [local.id, idle.id, bare.id], locked: true, approvals: [request] } }));
+    const [update] = await pushesFor(updateToken, 1);
+    assert.equal(update.body.aps["content-state"].requests.length, 1);
+    assert.equal(update.body.aps.alert, undefined);
+    assert.equal(update.body.aps.sound, undefined);
+    await pushesFor("c2".repeat(32), 1);
+    await sleep(300);
+    for (const token of [startToken, "c1".repeat(32), "c3".repeat(32), "c4".repeat(32)]) {
+      assert.equal(pushes.some((push) => push.url.pathname === `/3/device/${token}`), false);
+    }
+    socket.send(JSON.stringify({ card: { cards, locked: true, approvals: [{ ...request, id: "a2" }] } }));
+    const [, next] = await pushesFor(updateToken, 2, 3000);
+    assert.equal(next.body.aps.sound, "default");
+    await pushesFor(startToken, 1);
+    await pushesFor("c4".repeat(32), 1);
+  } finally {
+    socket.close(1000);
+  }
+});
+
 test("with notifications off, the card updates without lighting up the iPhone", { timeout: 10000 }, async () => {
   const card = newCard();
   const machineId = newMachine();

@@ -98,6 +98,7 @@ final class PhoneModel: ObservableObject {
             if notificationsEnabled, !oldValue {
                 Task { await enableNotifications() }
             } else if !notificationsEnabled {
+                nearby.configure([])
                 notificationProblem = nil
                 Task { await refresh() }
             }
@@ -216,7 +217,19 @@ final class PhoneModel: ObservableObject {
     private var approvalShortcuts: [String: AsyncThrowingStream<ApprovalEvent, Error>.Continuation] = [:]
     private var sentAnswers: Set<ApprovalKey> = []
 
-    func approveAction(onMachineWithId id: String) async throws -> ApprovalDecision {
+    private var approvalSceneActive = false
+
+    // 系统完成前台切换请求时，锁屏动画和场景激活可能还没结束。
+    private func waitForApprovalScene() async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !approvalSceneActive || UIApplication.shared.applicationState != .active {
+            guard ContinuousClock.now < deadline else { throw ForegroundRequired() }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try Task.checkCancellation()
+    }
+
+    func approveAction(onMachineWithId id: String, bringToForeground: @MainActor () async throws -> Void) async throws -> ApprovalDecision {
         guard approvalShortcuts[id] == nil else {
             throw ApprovalError(errorDescription: "Already waiting for a decision on this computer.")
         }
@@ -228,8 +241,20 @@ final class PhoneModel: ObservableObject {
             output.finish()
         }
 
-        let snapshot = try await checkApprovals(onMachineWithId: id, showInApp: true)
+        // 仅在有待办时请求前台。解锁期间不能把新的请求当成触发快捷指令的那一条。
+        let background = !approvalSceneActive || UIApplication.shared.applicationState != .active
+        var snapshot = try await checkApprovals(onMachineWithId: id, showInApp: !background)
+        if background, !snapshot.isEmpty {
+            let original = Set(snapshot.map(ApprovalKey.init))
+            if UIApplication.shared.applicationState != .active { try await bringToForeground() }
+            try await waitForApprovalScene()
+            snapshot = try await checkApprovals(onMachineWithId: id, showInApp: true)
+            guard Set(snapshot.map(ApprovalKey.init)) == original else {
+                throw ApprovalError(errorDescription: "Requests changed. Review them in the app.")
+            }
+        }
         guard let first = snapshot.first else { throw ApprovalError(errorDescription: "No requests are waiting.") }
+        try await waitForApprovalScene()
         let checkedAt = Date()
         var pending = Set(snapshot.map(ApprovalKey.init))
         let expiry = Task {
@@ -253,11 +278,20 @@ final class PhoneModel: ObservableObject {
             case .ready:
                 guard autoApprove else { continue }
                 automatic = Task {
-                    guard !Task.isCancelled else { return }
+                    do {
+                        try await waitForApprovalScene()
+                    } catch {
+                        output.finish(throwing: error)
+                        return
+                    }
+                    guard first.expiresAt > Date(), !Task.isCancelled else { return }
                     await approve(first)
                 }
             case .cancelled(let key):
-                if pending.contains(key) { autoApprove = false }
+                if pending.contains(key) {
+                    autoApprove = false
+                    automatic?.cancel()
+                }
             case .finished(let key, let decision, let result):
                 guard pending.contains(key) else { continue }
                 guard result.success else { throw ApprovalError(errorDescription: result.message) }
@@ -774,12 +808,15 @@ final class PhoneModel: ObservableObject {
                 if let previous = machines.first(where: { $0.machineId == response.machineId }) {
                     approvalShortcuts[previous.id]?.finish(throwing: ComputerNotPaired())
                     DeviceKey.delete(tag: previous.deviceId)
+                    NearbyKey.remove(deviceId: previous.deviceId)
                 }
+                if invite.platform == "macOS" { NearbyKey.save(invite: invite, deviceId: deviceId) }
                 machines.removeAll { $0.machineId == response.machineId }
                 machines.append(PairedMachine(machineId: response.machineId, machineName: response.machineName,
                                               platform: invite.platform, relay: invite.relay, deviceId: deviceId))
                 states[response.machineId] = nil
                 save()
+                configureNearbyNotifications()
                 pairingResult = OperationResult(success: true, message: "Paired with \(response.machineName)")
                 Task { await refresh() }
             } catch {
@@ -794,15 +831,23 @@ final class PhoneModel: ObservableObject {
     func remove(_ machine: PairedMachine) {
         approvalShortcuts[machine.id]?.finish(throwing: ComputerNotPaired())
         DeviceKey.delete(tag: machine.deviceId)
+        NearbyKey.remove(deviceId: machine.deviceId)
         machines.removeAll { $0.machineId == machine.machineId }
         states[machine.machineId] = nil
         statuses[machine.machineId] = nil
         save()
+        configureNearbyNotifications()
         // The card drops it, on the relay too (or goes, with the last computer).
         Task { await refresh() }
     }
 
     // MARK: - Notifications
+
+    private let nearby = NearbyNotifications()
+
+    func configureNearbyNotifications() {
+        nearby.configure(notificationsEnabled ? machines : [])
+    }
 
     func enableNotifications() async {
         let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
@@ -812,6 +857,7 @@ final class PhoneModel: ObservableObject {
             return
         }
         notificationProblem = nil
+        configureNearbyNotifications()
         UIApplication.shared.registerForRemoteNotifications()
     }
 
@@ -831,18 +877,27 @@ final class PhoneModel: ObservableObject {
     // MARK: - When the app opens
 
     func scenePhaseChanged(to phase: ScenePhase) {
+        approvalSceneActive = phase == .active
         if phase == .active { startLiveRefresh() } else { liveRefresh?.cancel() }
         switch phase {
         case .background:
+            AlertTiming.mark("background")
+            nearby.setForeground(false)
             cameFromBackground = true
             // "Paired with …" is news for this visit only.
             pairingResult = nil
         case .active:
+            nearby.setForeground(true)
             // Face ID's own sheet makes the app inactive and active again; only react to real launches.
             guard cameFromBackground else { return }
             cameFromBackground = false
+            AlertTiming.mark("active")
+            configureNearbyNotifications()
             // The app shows what's waiting now, so its notifications are done.
-            UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+            Task {
+                await AlertTiming.observe(clear: true)
+                AlertTiming.settings(await UNUserNotificationCenter.current().notificationSettings())
+            }
             Task { await Store.shared.refresh() }
             guard !machines.isEmpty, inFlight == nil else { return }
             Task { await refresh() }

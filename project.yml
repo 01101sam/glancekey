@@ -45,6 +45,7 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSUIElement: true
+        NSBluetoothAlwaysUsageDescription: $(APP_NAME) sends approval alerts directly to nearby paired iPhones.
         LSApplicationCategoryType: public.app-category.utilities
     settings:
       base:
@@ -100,6 +101,8 @@ targets:
         CFBundleShortVersionString: $(IPHONE_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSFaceIDUsageDescription: $(APP_NAME) uses Face ID to approve unlocking your computers.
+        NSBluetoothAlwaysUsageDescription: $(APP_NAME) receives approval alerts directly from your nearby Mac.
+        UIBackgroundModes: [bluetooth-central]
         NSCameraUsageDescription: $(APP_NAME) uses the camera to scan the pairing code your computer shows. The image stays on your iPhone.
         # Only encryption built into iOS (HTTPS, and CryptoKit for the signing keys and the sealed password's key),
         # which is exempt from export documentation, so App Store Connect doesn't ask about it for every upload.

@@ -103,7 +103,7 @@ Set it up after pairing, and again after pairing another iPhone or updating Glan
 
 How it works: PAM runs the checker (`glancekey-agent pam`) as root. It asks the GlanceKey agent or Mac app to show the request on your iPhone, then verifies the iPhone's signature against `approvers.json`. Problems are logged to syslog under `glancekey` (`journalctl -t glancekey`).
 
-**Notifications:** in the iPhone app, turn on **Notify me**. When a computer waits for you, your iPhone gets "… is waiting for you"; tap it to open GlanceKey. The relay sends it through Apple's push service (see [Notifications](#notifications)).
+**Notifications:** in the iPhone app, turn on **Notify me**. When a computer waits for you, your iPhone gets "… is waiting for you"; tap it to open GlanceKey. Nearby Macs try Bluetooth first, with Apple push notifications as a fallback (see [Notifications](#notifications)).
 
 On Linux this is mostly a convenience: your sudo password is your login password, and a program running as you has ways to catch it, for example the next time it's typed (by you, or by the agent on the lock screen).
 
@@ -133,9 +133,21 @@ Like notifications, the card needs the relay's APNs key, so a self-hosted relay 
 
 ## Notifications
 
+### Mac 附近的蓝牙提醒
+
+更新 Mac 和 iPhone 应用，在 iPhone 上打开 **Notify me**，允许两端使用蓝牙。旧配对需要重新扫码，才能生成蓝牙提醒密钥。请核对并移除 Mac 上的旧配对记录。如果使用 sudo 审批，请重新运行 **Turn on…**，确认新设备的指纹。
+
+Mac 为每个配对广播一个固定的随机服务标识。附近的设备可以观察到这个标识。蓝牙消息只包含时间、随机数和认证码。iPhone 验证消息并成功提交本地通知后，才回传认证回执。点开通知后，应用仍通过中继获取请求，审批仍需生物识别和签名。
+
+没有蓝牙订阅或发送失败时，Mac 立即使用远程推送。已发送的消息最多等 800 毫秒，超时后只为仍在等待审批的请求补发。回执丢失或迟到时可能重复提醒。手动划掉应用后，重新打开应用可恢复蓝牙接收。
+
+自建中继请先更新中继，再更新客户端。`quietCards` 列出本次已通过蓝牙提醒的卡片。中继仍更新已有卡片，但不再为这次请求响铃或启动新卡片。旧中继会忽略这个字段，可能重复提醒。
+
+### APNs
+
 The iPhone app gets a push token from Apple and gives it to its computers in every `hello`. A computer that starts waiting for an approval sends `{"notify": {"machineName", "pushTokens"}}` over its WebSocket, and the relay pushes the notification with the app's APNs key. It tries production first and the sandbox second, because an app installed from Xcode has a sandbox token. A newer notification for the same computer replaces the older one. Apple keeps trying to deliver it for as long as the request waits (`expiresIn`, two minutes from older computers). A computer can send six a minute, and one iPhone gets at most ten a minute and sixty an hour from all computers together, its Lock Screen card's alerts included: a `Recipient` Durable Object per push token counts them for an hour, under the (lowercase) token's SHA-256, and keeps nothing else.
 
-An iPhone with a Lock Screen card gets no notification from its computers: the card registration tells the relay whether notifications are on (`alerts`) and the push token. For a new request, the relay sends the card's update with an alert (it lights up the iPhone, shows the card and plays the sound), and only sends the regular notification when there's no card to do that: none started yet, or ended and not started again. A card you swiped away isn't something the relay can see, so a request then shows up silently.
+For APNs fallback, the relay handles alerts for an iPhone with a Lock Screen card. The card registration tells the relay whether notifications are on (`alerts`) and the push token. For a new request, the relay sends the card's update with an alert (it lights up the iPhone, shows the card and plays the sound), and only sends the regular notification when there's no card to do that: none started yet, or ended and not started again. A card you swiped away isn't something the relay can see, so a request then shows up silently.
 
 Setting up the key (once, or after revoking it):
 1. In the Apple Developer account, Certificates, Identifiers & Profiles › Keys › +: name it, tick **Apple Push Notifications service (APNs)**, and download `AuthKey_<key id>.p8`. Apple only lets you download it once; keep it in 1Password.

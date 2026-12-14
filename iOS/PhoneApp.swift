@@ -24,6 +24,7 @@ struct PhoneApp: App {
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        PhoneModel.shared.configureNearbyNotifications()
         LiveCardController.shared.start()
         Store.shared.start()
         // Apple asks apps to register at every launch; the token can change. Asking for permission first only
@@ -46,6 +47,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        await AlertTiming.delivered(response.notification)
         await PhoneModel.shared.openedFromNotification()
     }
 }
