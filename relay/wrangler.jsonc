@@ -49,7 +49,7 @@
   "preview_urls": false,
   "vars": {
     "APNS_TOPIC": "hk.0s.glancekey",
-    "APNS_ENVIRONMENT": "sandbox"
+    "APNS_ENVIRONMENT": "production"
   },
   "observability": {
     "enabled": false
